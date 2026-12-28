@@ -85,6 +85,7 @@ public class GenericDeviceHandler extends GenericWritingHandler {
         try {
             blockMode = RegisterConfig.parseOption(BlockPlanner.Mode.class, "blocks", cfg.blocks);
             errorPolicy = RegisterConfig.parseOption(ErrorPolicy.class, "errorPolicy", cfg.errorPolicy);
+            ChannelInfo.validateKeepLastTimeout(cfg.keepLastTimeout);
             Swap.parse(cfg.swap);
         } catch (IllegalArgumentException e) {
             updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, text("offline.invalid-option", e.getMessage()));
@@ -183,27 +184,38 @@ public class GenericDeviceHandler extends GenericWritingHandler {
         return dimension != null ? CoreItemFactory.NUMBER + ":" + dimension : CoreItemFactory.NUMBER;
     }
 
+    private enum StopReason {
+        BRIDGE_OFFLINE,
+        BRIDGE_ONLINE,
+        DISPOSE
+    }
+
     /** The polls belong to the bridge's connection, so they are registered again when the bridge returns. */
     @Override
     public void bridgeStatusChanged(ThingStatusInfo bridgeStatusInfo) {
         if (bridgeStatusInfo.getStatus() == ThingStatus.ONLINE) {
-            dispose();
+            stopCommunication(StopReason.BRIDGE_ONLINE);
             initialize();
         } else {
-            // the bridge closes its connection without initializing the Thing again: stop polling and writing until
-            // it is back, so that nothing sets the Thing ONLINE in the meantime
-            Plan p = plan;
-            if (p != null) {
-                deviceLost(p);
-            }
-            dispose();
+            stopCommunication(StopReason.BRIDGE_OFFLINE);
             updateStatus(ThingStatusDetail.BRIDGE_OFFLINE);
         }
     }
 
     @Override
     public void dispose() {
+        stopCommunication(StopReason.DISPOSE);
+    }
+
+    /** Bridge changes stop I/O, but only disposal or a successful read retires a pending expiry. */
+    private void stopCommunication(StopReason reason) {
         synchronized (planLock) {
+            Plan current = plan;
+            if (reason == StopReason.BRIDGE_OFFLINE && current != null) {
+                deviceLost(current);
+            } else if (reason == StopReason.DISPOSE) {
+                clearReadFailures();
+            }
             active = false;
             plan = null;
             cancel(replanJob);

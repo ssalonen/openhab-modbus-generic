@@ -83,7 +83,8 @@ With `expect`, a template checks after the start that it fits the connected devi
 | `maxTries`                | integer | 3       | Tries per request.                                                                                           |
 | `writeMaxTries`           | integer |         | Tries per write. If empty, `maxTries` is used.                                                               |
 | `writeMultiple`           | boolean | false   | Write single coils and registers with function 15 and 16 instead of 5 and 6.                                 |
-| `errorPolicy`             | text    | undef   | Value of a channel that cannot be read: `undef` or `keepLast`. With `undef`, all channels become UNDEF when the Thing goes OFFLINE. |
+| `errorPolicy`             | text    | undef   | Fallback when `keepLastTimeout` is unset. Use `undef` or `keepLast`. |
+| `keepLastTimeout`         | integer |         | Milliseconds from the first failed read until `UNDEF`. Use `0` for immediate expiry or `-1` to keep the value indefinitely. |
 | `updateUnchangedInterval` | decimal | 600     | Seconds after which an unchanged value is posted again. `0`: after every poll.                               |
 
 The Thing and individual channels accept `scanInterval` in seconds with millisecond steps.
@@ -129,6 +130,7 @@ All channel types except `timestamp` share these parameters:
 | `commandOff`        | decimal |         | Raw value written for `OFF`. If empty, `0`.                                                                                      |
 | `stateOn`           | decimal |         | Raw value read as `ON` or `OPEN`. If empty, `commandOn` if one of the two values above is set and neither `commandAddress` nor `commandBit` is set, otherwise every value except `0`. |
 | `scanInterval`      | decimal |         | Poll interval in seconds; overrides the Thing's value. `0`: read once at the start and on a `REFRESH` command.                   |
+| `keepLastTimeout`    | integer |         | Milliseconds to keep the last value after a failed read. Overrides the Thing setting. |
 | `write`             | text    | never   | `never`, `always`, `on-change`, `only` (see [Writing](#writing)).                                                                |
 | `commandAddress`    | integer |         | Address for commands. Required when changing tables. See [Different Registers for State and Command](#different-registers-for-state-and-command). |
 | `commandType`       | text    | auto    | Write table. Use `holding` or `coil` to override the table inferred from `inputType`. |
@@ -444,6 +446,43 @@ The numbers count from the start of the Thing.
 | `block-errors`   | String    | Failed and total requests with the last error of each read block that has failed. |
 
 The Thing properties `blocks`, `requestsPerMinute` and `splitPoints` show how the channels were grouped into read requests.
+
+### Keeping Values During Read Errors
+
+For example, keep a heat pump's water temperature for 30 seconds during a communication outage.
+Mark its running state unknown on the first failure and retain its lifetime energy total until the next successful read.
+The channels below use an existing TCP bridge and illustrative register addresses.
+
+```yaml
+version: 1
+things:
+  modbus:generic:plant:heatpump:
+    bridge: modbus:tcp:plant
+    config: { scanInterval: 5, keepLastTimeout: 30000 }
+    channels:
+      water:
+        type: number
+        config: { address: 100, scale: 0.1, unit: "°C" }
+      running:
+        type: switch
+        config: { address: 101, bit: 0, keepLastTimeout: 0 }
+      total:
+        type: number
+        config: { address: 102, dataType: uint32, unit: kWh, keepLastTimeout: -1 }
+```
+
+The timeout starts on the first failed poll or refresh, after request retries.
+It also starts for other polled channels when the device or its bridge goes `OFFLINE` because of a communication error.
+The timer continues while the bridge is offline and during reconnection.
+Further failures do not extend the deadline.
+The channel reports `UNDEF` at expiry even without another poll or a previous value.
+A successful read cancels the timeout.
+A device value configured as `nanValue` still reports `UNDEF` immediately.
+Retention does not suppress read errors or let a partial write reuse old values.
+
+If neither the channel nor the Thing sets `keepLastTimeout`, `errorPolicy` keeps its existing behavior.
+With `undef`, the binding clears the values of a failing block and all polled values when communication is lost.
+With `keepLast`, it retains values indefinitely.
 
 ### When the Thing Goes OFFLINE
 

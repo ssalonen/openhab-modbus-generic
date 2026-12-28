@@ -69,6 +69,8 @@ public class RegisterConfig {
     public @Nullable BigDecimal stateOn;
     /** Poll interval in seconds, 0 polls only on a refresh command; null means the Thing default. */
     public @Nullable BigDecimal scanInterval;
+    /** Milliseconds from the first failed read to UNDEF. Null inherits the Thing setting. */
+    public @Nullable Integer keepLastTimeout;
     /** never, always, on-change or only. */
     public String write = "never";
     /**

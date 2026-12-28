@@ -105,6 +105,12 @@
                   ],
                   "default": "undef"
                 },
+                "keepLastTimeout": {
+                  "type": "integer",
+                  "minimum": -1,
+                  "maximum": 2147483647,
+                  "description": "Milliseconds after the first failed read until UNDEF. 0 means immediately, -1 keeps the value. Empty uses errorPolicy."
+                },
                 "updateUnchangedInterval": {
                   "type": "number",
                   "minimum": 0,
@@ -318,6 +324,12 @@
                               "type": "number",
                               "minimum": 0,
                               "description": "Poll interval in seconds, overrides the Thing's value. 0: only at start and on REFRESH."
+                            },
+                            "keepLastTimeout": {
+                              "type": "integer",
+                              "minimum": -1,
+                              "maximum": 2147483647,
+                              "description": "Milliseconds after the first failed read until UNDEF. 0 means immediately, -1 keeps the value. Empty uses the Thing setting."
                             },
                             "write": {
                               "enum": [

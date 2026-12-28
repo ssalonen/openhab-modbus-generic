@@ -1911,6 +1911,190 @@ class GenericDeviceHandlerTest {
     }
 
     @Test
+    void channelTimeoutOverridesThingTimeoutAndLegacyPolicy() {
+        RecordingHandler h = start(
+                Map.of("errorPolicy", "keepLast", "keepLastTimeout", 200, "updateUnchangedInterval", 0),
+                channel("status", "number", Map.of("address", 1, "keepLastTimeout", 0)),
+                channel("temperature", "number", Map.of("address", 2)),
+                channel("total", "number", Map.of("address", 3, "keepLastTimeout", -1)),
+                timestamp("temperature-error", "temperature", "read-error"));
+        Poll poll = h.polls.getFirst();
+        poll.callback().handle(registers(poll.request(), 1, 21, 1000));
+        fail(poll, new ModbusSlaveIOException());
+        verifyStamped("temperature-error", 1);
+        verify(callback).stateUpdated(new ChannelUID(THING_UID, "status"), UnDefType.UNDEF);
+        ChannelUID temperature = new ChannelUID(THING_UID, "temperature");
+        verify(callback, never()).stateUpdated(temperature, UnDefType.UNDEF);
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(temperature, UnDefType.UNDEF);
+        // No new timeout or repeated UNDEF until that channel gets a successful read.
+        fail(poll, new ModbusSlaveIOException());
+        fail(poll, new ModbusSlaveIOException());
+        assertEquals(ThingStatus.OFFLINE, h.getThing().getStatus());
+        verify(callback, after(300).times(1)).stateUpdated(temperature, UnDefType.UNDEF);
+        verify(callback).stateUpdated(new ChannelUID(THING_UID, "status"), UnDefType.UNDEF);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "total"), UnDefType.UNDEF);
+        poll.callback().handle(registers(poll.request(), 1, 21, 1000));
+        fail(poll, new ModbusSlaveIOException());
+        verify(callback, timeout(TIMEOUT_MS).times(2)).stateUpdated(temperature, UnDefType.UNDEF);
+    }
+
+    @Test
+    void refreshFailureExpiresWithoutAPreviousValueOrAnotherRequest() {
+        RecordingHandler h = start(Map.of("scanInterval", 0, "keepLastTimeout", -1),
+                channel("a", "number", Map.of("address", 1, "keepLastTimeout", 50)));
+        fail(h.oneTimePolls.getFirst(), new ModbusSlaveIOException());
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(new ChannelUID(THING_UID, "a"), UnDefType.UNDEF);
+        assertEquals(1, h.oneTimePolls.size());
+    }
+
+    @Test
+    void successfulRefreshCancelsExpiryEvenIfValueIsUnchanged() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", 200), channel("a", "number", Map.of("address", 1)));
+        Poll poll = h.polls.getFirst();
+        poll.callback().handle(registers(poll.request(), 42));
+        fail(poll, new ModbusSlaveIOException());
+        ChannelUID uid = new ChannelUID(THING_UID, "a");
+        h.handleCommand(uid, RefreshType.REFRESH);
+        answerRead(h, 0, 42);
+        verify(callback, after(300).never()).stateUpdated(uid, UnDefType.UNDEF);
+        h.handleCommand(uid, RefreshType.REFRESH);
+        fail(h.oneTimePolls.getLast(), new ModbusSlaveIOException());
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(uid, UnDefType.UNDEF);
+    }
+
+    @Test
+    void slowBlockStartsItsOwnRetentionWhenDeviceGoesOffline() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", -1), channel("fast", "number", Map.of("address", 1)),
+                channel("slow", "number", Map.of("address", 100, "scanInterval", 3600, "keepLastTimeout", 100)));
+        Poll fast = pollAt(h, 1);
+        Poll slow = pollAt(h, 100);
+        fast.callback().handle(registers(fast.request(), 1));
+        slow.callback().handle(registers(slow.request(), 2));
+        for (int i = 0; i < 3; i++) {
+            fail(fast, new ModbusSlaveIOException());
+        }
+        fail(h.oneTimePolls.getFirst(), new ModbusSlaveIOException());
+        assertEquals(ThingStatus.OFFLINE, h.getThing().getStatus());
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(new ChannelUID(THING_UID, "slow"), UnDefType.UNDEF);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "fast"), UnDefType.UNDEF);
+    }
+
+    @Test
+    void adaptiveSplitDoesNotDiscardTheFirstFailureDeadline() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", 200), channel("a", "number", Map.of("address", 1)),
+                channel("b", "number", Map.of("address", 2)));
+        ModbusSlaveErrorResponseException error = mock(ModbusSlaveErrorResponseException.class);
+        when(error.getExceptionCode()).thenReturn(ModbusSlaveErrorResponseException.ILLEGAL_DATA_ACCESS);
+        fail(h.polls.getFirst(), error);
+        waitFor(() -> h.polls.size() == 2);
+        Poll first = pollAt(h, 1);
+        first.callback().handle(registers(first.request(), 12));
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(new ChannelUID(THING_UID, "b"), UnDefType.UNDEF);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "a"), UnDefType.UNDEF);
+    }
+
+    @Test
+    void replacementWithSameIdStartsItsOwnFailurePeriod() {
+        Channel channel = channel("a", "number", Map.of("address", 10, "keepLastTimeout", 60000));
+        RecordingHandler h = start(Map.of(), channel);
+        fail(h.polls.getFirst(), new ModbusSlaveIOException());
+        verify(callback, never()).stateUpdated(channel.getUID(), UnDefType.UNDEF);
+
+        channel.getConfiguration().put("address", 20);
+        channel.getConfiguration().put("keepLastTimeout", 0);
+        h.channelLinked(channel.getUID());
+        // Wait until the link change has finished replaying states to the new links.
+        waitFor(() -> "block1=holding 20+1 @30s [a]"
+                .equals(h.getThing().getProperties().get(GenericBindingConstants.PROPERTY_BLOCKS)));
+        fail(h.polls.getLast(), new ModbusSlaveIOException());
+        verify(callback).stateUpdated(channel.getUID(), UnDefType.UNDEF);
+    }
+
+    private static void bridgeStatus(RecordingHandler handler, ThingStatus status) {
+        ThingStatusInfo info = mock(ThingStatusInfo.class);
+        when(info.getStatus()).thenReturn(status);
+        handler.bridgeStatusChanged(info);
+    }
+
+    @Test
+    void bridgeOutageExpiresEvenWhenPollingHasStopped() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", 250), channel("a", "number", Map.of("address", 1)),
+                channel("b", "number", Map.of("address", 2, "keepLastTimeout", -1)));
+        Poll poll = h.polls.getFirst();
+        poll.callback().handle(registers(poll.request(), 12, 34));
+        bridgeStatus(h, ThingStatus.OFFLINE);
+        assertEquals(ThingStatusDetail.BRIDGE_OFFLINE, h.getThing().getStatusInfo().getStatusDetail());
+        // A late response from the disconnected bridge must not cancel expiry.
+        poll.callback().handle(registers(poll.request(), 99, 99));
+        verify(callback, never()).stateUpdated(any(), eq(UnDefType.UNDEF));
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(new ChannelUID(THING_UID, "a"), UnDefType.UNDEF);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "b"), UnDefType.UNDEF);
+        verifyPosted("a", 99, 0);
+    }
+
+    @Test
+    void bridgeOnlineAloneDoesNotMakeRetainedReadingsFresh() {
+        Bridge bridge = mock(Bridge.class);
+        ThingUID bridgeUID = new ThingUID("modbus:tcp:bridge");
+        when(callback.getBridge(bridgeUID)).thenReturn(bridge);
+        when(bridge.getStatus()).thenReturn(ThingStatus.ONLINE);
+        Thing thing = ThingBuilder.create(GenericBindingConstants.THING_TYPE_GENERIC, THING_UID).withBridge(bridgeUID)
+                .withConfiguration(new Configuration(Map.of("keepLastTimeout", 500)))
+                .withChannels(channel("a", "number", Map.of("address", 1)),
+                        channel("b", "number", Map.of("address", 100)))
+                .build();
+        RecordingHandler h = start(thing);
+        bridgeStatus(h, ThingStatus.OFFLINE);
+        h.polls.clear(); // the recording handler has no real bridge to unregister its polls
+        bridgeStatus(h, ThingStatus.ONLINE);
+        Poll poll = pollAt(h, 1);
+        poll.callback().handle(registers(poll.request(), 42));
+        verifyPosted("a", 42, 1);
+        verify(callback, timeout(TIMEOUT_MS)).stateUpdated(new ChannelUID(THING_UID, "b"), UnDefType.UNDEF);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "a"), UnDefType.UNDEF);
+    }
+
+    @Test
+    void removingThingDuringBridgeOutageCancelsExpiry() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", 200), channel("a", "number", Map.of("address", 1)));
+        bridgeStatus(h, ThingStatus.OFFLINE);
+        h.dispose();
+        verify(callback, after(300).never()).stateUpdated(any(), eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    void disposeRetiresTheOldExpiry() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", 200), channel("a", "number", Map.of("address", 1)));
+        fail(h.polls.getFirst(), new ModbusSlaveIOException());
+        h.dispose();
+        h.modbusInitialize();
+        verify(callback, after(300).never()).stateUpdated(any(), eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    void retainedStateCannotReplaceAFailedPrerequisiteRead() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", -1),
+                channel("relay", "switch", Map.of("address", 1, "bit", 0, "write", "always")));
+        Poll poll = h.polls.getFirst();
+        poll.callback().handle(registers(poll.request(), 0x40));
+        fail(poll, new ModbusSlaveIOException());
+        command(h, "relay", "ON");
+        fail(h.oneTimePolls.getFirst(), new ModbusSlaveIOException());
+        assertTrue(h.writes.isEmpty());
+    }
+
+    @Test
+    void rejectsNegativeTimeoutOtherThanMinusOne() {
+        RecordingHandler h = start(Map.of("keepLastTimeout", -2), channel("a", "number", Map.of("address", 1)));
+        assertTrue(h.polls.isEmpty());
+        assertEquals(ThingStatusDetail.CONFIGURATION_ERROR, h.getThing().getStatusInfo().getStatusDetail());
+        h.dispose();
+        h = start(Map.of(), channel("a", "number", Map.of("address", 1, "keepLastTimeout", -2)));
+        assertTrue(h.polls.isEmpty());
+        assertEquals(ThingStatusDetail.CONFIGURATION_ERROR, h.getThing().getStatusInfo().getStatusDetail());
+    }
+
+    @Test
     void keepsTheLastValueIfConfigured() {
         RecordingHandler h = start(Map.of("errorPolicy", "keepLast"), channel("a", "number", Map.of("address", 1)));
         Poll poll = h.polls.getFirst();
