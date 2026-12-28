@@ -25,6 +25,7 @@ import org.openhab.core.items.events.ItemEventFactory;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingUID;
+import org.openhab.core.types.RefreshType;
 import org.openhab.core.types.UnDefType;
 
 /**
@@ -96,6 +97,85 @@ public class VirtualSerialTest extends GenericWireFixture {
         command("SecondFanSpeed", 65);
         bus.expectWrite(7, 65);
         expectSpeeds(32, 65);
+    }
+
+    @Test
+    public void oneFailedPollHonorsIndependentChannelDeadlines() throws Exception {
+        // Three views of one register share the same failed request and the same recovery.
+        load("""
+                version: 1
+                things:
+                  modbus:generic:generic-test:device:
+                    bridge: modbus:serial:generic-test
+                    config: { slave: 7, scanInterval: 0.25, maxTries: 1, keepLastTimeout: 2000 }
+                    channels:
+                      immediate:
+                        itemType: Number
+                        config: { address: 100, keepLastTimeout: 0 }
+                      timed:
+                        itemType: Number
+                        config: { address: 100 }
+                      retained:
+                        itemType: Number
+                        config: { address: 100, keepLastTimeout: -1 }
+                items:
+                  ImmediateSpeed:
+                    type: Number
+                    channel: modbus:generic:generic-test:device:immediate
+                  TimedSpeed:
+                    type: Number
+                    channel: modbus:generic:generic-test:device:timed
+                  RetainedSpeed:
+                    type: Number
+                    channel: modbus:generic:generic-test:device:retained
+                """);
+        expectAllSpeeds(50);
+        bus.silenceSecondUnit();
+        waitForAssert(() -> {
+            assertEquals(UnDefType.UNDEF, requireNonNull(items.get("ImmediateSpeed")).getState());
+            assertEquals(new DecimalType(50), requireNonNull(items.get("TimedSpeed")).getState());
+        });
+        waitForAssert(() -> {
+            assertEquals(ThingStatus.OFFLINE, requireNonNull(things.get(DEVICE)).getStatus());
+            assertEquals(UnDefType.UNDEF, requireNonNull(items.get("TimedSpeed")).getState());
+            assertEquals(new DecimalType(50), requireNonNull(items.get("RetainedSpeed")).getState());
+        });
+        bus.restoreSecondUnit(55);
+        expectAllSpeeds(55);
+    }
+
+    private void expectAllSpeeds(int value) {
+        waitForAssert(() -> {
+            for (String item : new String[] { "ImmediateSpeed", "TimedSpeed", "RetainedSpeed" }) {
+                assertEquals(new DecimalType(value), requireNonNull(items.get(item)).getState(), item);
+            }
+        });
+    }
+
+    @Test
+    public void failedRefreshExpiresWithoutPollingAndRecoversOnDemand() throws Exception {
+        load("""
+                version: 1
+                things:
+                  modbus:generic:generic-test:device:
+                    bridge: modbus:serial:generic-test
+                    config: { slave: 7, scanInterval: 0, maxTries: 1, keepLastTimeout: -1 }
+                    channels:
+                      speed:
+                        itemType: Number
+                        config: { address: 100, keepLastTimeout: 500 }
+                items:
+                  GenericYamlValue:
+                    type: Number
+                    channel: modbus:generic:generic-test:device:speed
+                """);
+        waitForAssert(() -> assertEquals(new DecimalType(50), requireNonNull(items.get(ITEM)).getState()));
+        bus.silenceSecondUnit();
+        events.post(ItemEventFactory.createCommandEvent(ITEM, RefreshType.REFRESH));
+        waitForAssert(() -> assertEquals(UnDefType.UNDEF, requireNonNull(items.get(ITEM)).getState()));
+        bus.restoreSecondUnit(55);
+        events.post(ItemEventFactory.createCommandEvent(ITEM, RefreshType.REFRESH));
+        waitForAssert(() -> assertEquals(new DecimalType(55), requireNonNull(items.get(ITEM)).getState()));
     }
 
     private void expectOutage(ThingUID second, int firstSpeed) {
