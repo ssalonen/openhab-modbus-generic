@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -59,6 +60,14 @@ import org.openhab.core.types.UnDefType;
  */
 @NonNullByDefault
 abstract class GenericPollingHandler extends GenericHandlerBase {
+
+    /** One entry per uninterrupted series of failed reads, including after expiry. Guarded by planLock. */
+    private final Map<String, ReadFailure> readFailures = new HashMap<>();
+
+    private static final class ReadFailure {
+        @Nullable
+        ScheduledFuture<?> expiry;
+    }
 
     GenericPollingHandler(Thing thing, GenericStateDescriptionProvider stateDescriptions) {
         super(thing, stateDescriptions);
@@ -136,6 +145,7 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
                         lastState.remove(id);
                         lastStateTime.remove(id);
                         unexpected.remove(id);
+                        clearReadFailure(id);
                     }
                 });
             }
@@ -222,6 +232,7 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
             ChannelInfo ci = p.channels.get(s.id());
             if (ci != null) {
                 State state = decodeOrUndef(ci, b.start(), result);
+                clearReadFailure(ci.uid().getId());
                 publish(ci.uid(), state);
                 checkExpected(ci, state);
                 stamp(ci, Event.READ_SUCCESS);
@@ -230,13 +241,64 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
         updateOverallStatus(p);
     }
 
+    void clearReadFailures() {
+        synchronized (planLock) {
+            readFailures.values().forEach(failure -> cancel(failure.expiry));
+            readFailures.clear();
+        }
+    }
+
+    private void clearReadFailure(String id) {
+        ReadFailure failure = readFailures.remove(id);
+        if (failure != null) {
+            cancel(failure.expiry);
+        }
+    }
+
+    /** Explicit timeouts start on the first failure. Without one, keep the existing block failure thresholds. */
+    private void readFailed(Plan p, ChannelInfo ci, boolean applyErrorPolicy) {
+        Integer timeout = ci.cfg().keepLastTimeout;
+        if (timeout == null) {
+            timeout = config.keepLastTimeout;
+        }
+        synchronized (planLock) {
+            if (!isCurrent(p)) {
+                return;
+            }
+            if (timeout == null) {
+                if (applyErrorPolicy && errorPolicy == ErrorPolicy.UNDEF) {
+                    publish(ci.uid(), UnDefType.UNDEF);
+                }
+                return;
+            }
+            String id = ci.uid().getId();
+            if (timeout < 0 || readFailures.containsKey(id)) {
+                return;
+            }
+            ReadFailure failure = new ReadFailure();
+            readFailures.put(id, failure);
+            if (timeout == 0) {
+                publish(ci.uid(), UnDefType.UNDEF);
+            } else {
+                ChannelUID uid = ci.uid();
+                failure.expiry = scheduler.schedule(() -> {
+                    synchronized (planLock) {
+                        // Cancellation cannot stop a callback that was already waiting for the lock.
+                        if (failure.equals(readFailures.get(id))) {
+                            publish(uid, UnDefType.UNDEF);
+                        }
+                    }
+                }, timeout, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
     /**
      * An exception response "illegal data address" means that the block covers registers the device does not
      * have, so it is split at once. Other failures split after {@link BlockState#FAILURES_BEFORE_SPLIT} in a row, but
      * only while
      * the device answers: split points are kept, and a device that is switched off would otherwise end up with one
-     * request per channel. A block with a single channel cannot be split; its channel becomes UNDEF instead, unless
-     * {@link DeviceConfig#errorPolicy} keeps the last value.
+     * request per channel. Timeout-based state retention is independent of splitting.
      */
     void onFailure(BlockState bs, AsyncModbusFailure<ModbusReadRequestBlueprint> failure) {
         synchronized (planLock) {
@@ -262,28 +324,24 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
             countFailure(p, bs);
         }
         logger.debug("{}: reading {} failed: {}", thing.getUID(), b, cause.getMessage());
-        b.specs().stream().map(s -> p.channels.get(s.id())).filter(Objects::nonNull)
-                .forEach(ci -> stamp(ci, Event.READ_ERROR));
         boolean failing = illegalAddress || consecutive >= BlockState.FAILURES_BEFORE_SPLIT;
         // A gateway exception gives no information about the requested range, even if a sibling poll succeeded.
         boolean deviceAnswers = cause instanceof ModbusSlaveErrorResponseException ? errorResponse
                 : bs.othersAnswered(reads.get());
-        if (failing && deviceAnswers && config.adaptive) {
-            String key = BlockPlanner.splitPointFor(b);
-            if (key != null && splitPoints.add(key)) {
-                logger.debug("{}: splitting {} at {}", thing.getUID(), b.name(), key);
-                updateProperty(PROPERTY_SPLIT_POINTS, String.join(",", new LinkedHashSet<>(splitPoints)));
-                scheduleReplan(0);
-                return;
+        String key = failing && deviceAnswers && config.adaptive ? BlockPlanner.splitPointFor(b) : null;
+        boolean split = key != null && splitPoints.add(key);
+        for (Spec spec : b.specs()) {
+            ChannelInfo ci = p.channels.get(spec.id());
+            if (ci != null) {
+                stamp(ci, Event.READ_ERROR);
+                readFailed(p, ci, failing && !split);
             }
         }
-        if (failing && errorPolicy == ErrorPolicy.UNDEF) {
-            for (Spec s : b.specs()) {
-                ChannelInfo ci = p.channels.get(s.id());
-                if (ci != null) {
-                    publish(ci.uid(), UnDefType.UNDEF);
-                }
-            }
+        if (split) {
+            logger.debug("{}: splitting {} at {}", thing.getUID(), b.name(), key);
+            updateProperty(PROPERTY_SPLIT_POINTS, String.join(",", new LinkedHashSet<>(splitPoints)));
+            scheduleReplan(0);
+            return;
         }
         updateOverallStatus(p);
     }
@@ -416,18 +474,16 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
     }
 
     /**
-     * The device stopped answering: with {@code errorPolicy: undef} all polled channels become UNDEF, also those of
-     * blocks that are read rarely and have not failed yet.
+     * The device stopped answering. Apply each polled channel's failure policy, including slow blocks that have not
+     * failed yet.
      */
     void deviceLost(Plan p) {
         for (BlockState bs : p.blocks.values()) {
             bs.markStale();
-            if (errorPolicy == ErrorPolicy.UNDEF) {
-                for (Spec s : bs.block.specs()) {
-                    ChannelInfo ci = p.channels.get(s.id());
-                    if (ci != null) {
-                        publish(ci.uid(), UnDefType.UNDEF);
-                    }
+            for (Spec s : bs.block.specs()) {
+                ChannelInfo ci = p.channels.get(s.id());
+                if (ci != null) {
+                    readFailed(p, ci, true);
                 }
             }
         }
@@ -517,6 +573,7 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
                 deviceAnswered();
                 lastStateTime.remove(ci.uid().getId());
                 State state = decodeOrUndef(ci, ci.start(), r);
+                clearReadFailure(ci.uid().getId());
                 publish(ci.uid(), state);
                 checkExpected(ci, state);
                 stamp(ci, Event.READ_SUCCESS);
@@ -525,10 +582,8 @@ abstract class GenericPollingHandler extends GenericHandlerBase {
                 logger.debug("{}: refresh failed: {}", ci.uid(), f.getCause().getMessage());
                 readErrors.incrementAndGet();
                 stamp(ci, Event.READ_ERROR);
-                // the polls decide this for all other channels
-                if (ci.intervalMs() == 0 && errorPolicy == ErrorPolicy.UNDEF) {
-                    publish(ci.uid(), UnDefType.UNDEF);
-                }
+                // With the legacy policy, polls decide the state for regularly polled channels.
+                readFailed(p, ci, ci.intervalMs() == 0);
             }));
         }
     }

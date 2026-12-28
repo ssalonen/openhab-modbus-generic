@@ -193,10 +193,12 @@ abstract class GenericHandlerBase extends BaseModbusThingHandler {
 
     /** Posts the last known value again, and once more after the next poll in case it is outdated. */
     void repeatState(ChannelUID uid) {
-        State state = lastState.get(uid.getId());
-        if (state != null) {
-            updateState(uid, state);
-            lastStateTime.remove(uid.getId());
+        synchronized (planLock) {
+            State state = lastState.get(uid.getId());
+            if (state != null) {
+                updateState(uid, state);
+                lastStateTime.remove(uid.getId());
+            }
         }
     }
 

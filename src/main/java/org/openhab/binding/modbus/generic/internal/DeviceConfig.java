@@ -44,6 +44,8 @@ public class DeviceConfig {
     public boolean writeMultiple = false;
     /** What happens to a value that cannot be read: undef or keepLast. */
     public String errorPolicy = "undef";
+    /** Milliseconds from the first failed read to UNDEF, -1 keeps the state indefinitely. Null uses errorPolicy. */
+    public @Nullable Integer keepLastTimeout;
     /** Seconds after which an unchanged value is posted again, 0 posts the result of every poll. */
     public BigDecimal updateUnchangedInterval = BigDecimal.valueOf(600);
 }

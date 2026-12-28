@@ -135,6 +135,7 @@ record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, Re
         DataType type = DataType.parse(rc.dataType);
         int length = BlockPlanner.isBitType(inputType) ? 1 : ValueCodec.registerCount(type, rc.count);
         String swap = rc.swap;
+        validateKeepLastTimeout(rc.keepLastTimeout);
         BigDecimal interval = rc.scanInterval;
         long intervalMs = millis(interval != null ? interval : cfg.scanInterval);
         if (intervalMs < MIN_INTERVAL_MS && (interval != null ? interval : cfg.scanInterval).signum() != 0) {
@@ -216,6 +217,12 @@ record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, Re
             throw new IllegalArgumentException("writing to another table needs commandAddress");
         }
         return commandType;
+    }
+
+    static void validateKeepLastTimeout(@Nullable Integer timeout) {
+        if (timeout != null && timeout < -1) {
+            throw new IllegalArgumentException("keepLastTimeout must be -1 or a non-negative number of milliseconds");
+        }
     }
 
     static long millis(BigDecimal seconds) {

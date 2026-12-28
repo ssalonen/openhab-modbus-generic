@@ -85,6 +85,12 @@
 			</options>
 			<default>undef</default>
 		</parameter>
+		<parameter name="keepLastTimeout" type="integer" min="-1" max="2147483647" unit="ms">
+			<advanced>true</advanced>
+			<label>Keep Last Value</label>
+			<description>Milliseconds after the first failed read until UNDEF. 0 means immediately, -1 keeps the value. Empty
+				uses errorPolicy.</description>
+		</parameter>
 		<parameter name="updateUnchangedInterval" type="decimal" min="0" unit="s">
 			<advanced>true</advanced>
 			<label>Repeat Unchanged Values</label>
@@ -193,6 +199,12 @@
 		<parameter name="scanInterval" type="decimal" min="0" unit="s" step="0.001">
 			<label>Poll Interval</label>
 			<description>Empty means the Thing default, 0 means only once at the start and on a refresh command.</description>
+		</parameter>
+		<parameter name="keepLastTimeout" type="integer" min="-1" max="2147483647" unit="ms">
+			<advanced>true</advanced>
+			<label>Keep Last Value</label>
+			<description>Milliseconds after the first failed read until UNDEF. 0 means immediately, -1 keeps the value. Empty
+				uses the Thing setting.</description>
 		</parameter>
 		<parameter name="write" type="text">
 			<label>Write</label>
