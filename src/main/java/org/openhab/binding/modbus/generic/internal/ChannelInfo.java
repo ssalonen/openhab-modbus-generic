@@ -23,6 +23,7 @@ import javax.measure.Unit;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.openhab.binding.modbus.generic.internal.GenericHandlerBase.ErrorPolicy;
 import org.openhab.binding.modbus.generic.internal.ValueCodec.BitField;
 import org.openhab.binding.modbus.generic.internal.ValueCodec.DataType;
 import org.openhab.binding.modbus.generic.internal.ValueCodec.Swap;
@@ -41,6 +42,8 @@ import org.openhab.core.types.util.UnitUtils;
  * @param length number of registers, or bits for coils and discrete inputs
  * @param bits the configured part of the value, or null for the whole value
  * @param intervalMs 0 if the channel is not polled
+ * @param errorPolicy effective read error policy
+ * @param updateUnchangedIntervalMs minimum time between identical updates, 0 to post every reading
  * @param commandType the resolved destination table
  * @param commandStart the protocol address that commands are written to
  * @param commandBits explicit command field, or null to use the default for the destination
@@ -49,8 +52,8 @@ import org.openhab.core.types.util.UnitUtils;
 @NonNullByDefault
 record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, RegisterConfig cfg, String inputType,
         int start, int length, DataType type, Swap swap, @Nullable BitField bits, long intervalMs,
-        @Nullable Unit<?> unit, WriteMode writeMode, Map<BigDecimal, String> options, String commandType,
-        int commandStart, @Nullable BitField commandBits) {
+        ErrorPolicy errorPolicy, long updateUnchangedIntervalMs, @Nullable Unit<?> unit, WriteMode writeMode,
+        Map<BigDecimal, String> options, String commandType, int commandStart, @Nullable BitField commandBits) {
 
     private static final long MIN_INTERVAL_MS = 10;
 
@@ -134,11 +137,25 @@ record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, Re
         }
         DataType type = DataType.parse(rc.dataType);
         int length = BlockPlanner.isBitType(inputType) ? 1 : ValueCodec.registerCount(type, rc.count);
+        if (start > 65536 - length) {
+            throw new IllegalArgumentException("read extends beyond address 65535");
+        }
         String swap = rc.swap;
         BigDecimal interval = rc.scanInterval;
         long intervalMs = millis(interval != null ? interval : cfg.scanInterval);
         if (intervalMs < MIN_INTERVAL_MS && (interval != null ? interval : cfg.scanInterval).signum() != 0) {
             throw new IllegalArgumentException("scanInterval must be 0 or at least 0.01");
+        }
+        if (rc.verifyDelay.signum() < 0 || rc.verifyDelay.compareTo(BigDecimal.valueOf(Long.MAX_VALUE, 3)) > 0
+                || rc.verifyDelay.stripTrailingZeros().scale() > 3) {
+            throw new IllegalArgumentException("verifyDelay must be non-negative with millisecond precision");
+        }
+        String policy = rc.errorPolicy;
+        ErrorPolicy errorPolicy = RegisterConfig.parseOption(ErrorPolicy.class, "errorPolicy",
+                policy != null && !policy.isBlank() ? policy : cfg.errorPolicy);
+        BigDecimal repeat = rc.updateUnchangedInterval;
+        if (repeat != null && repeat.signum() < 0) {
+            throw new IllegalArgumentException("updateUnchangedInterval must be at least 0");
         }
         WriteMode writeMode = WriteMode.parse(rc.write);
         Unit<?> unit = null;
@@ -169,6 +186,10 @@ record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, Re
         }
         BitField bits = BlockPlanner.isBitType(inputType) ? null
                 : bitField(type, "bit", rc.bit, "bitLength", rc.bitLength);
+        if (rc.writeSettleTime.signum() < 0 || rc.writeSettleTime.compareTo(BigDecimal.valueOf(Long.MAX_VALUE, 3)) > 0
+                || rc.writeSettleTime.stripTrailingZeros().scale() > 3) {
+            throw new IllegalArgumentException("writeSettleTime must be non-negative with millisecond precision");
+        }
         Integer commandAddress = rc.commandAddress;
         String commandType = resolveCommandType(rc, inputType, writeMode);
         int commandStart = commandAddress == null ? start : commandAddress - cfg.addressing;
@@ -193,8 +214,9 @@ record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, Re
                 commandLength == null ? 1 : commandLength);
         return new ChannelInfo(ch.getUID(), kind, properties, rc, inputType, start, length, type,
                 Swap.parse(swap != null && !swap.isBlank() ? swap : cfg.swap), bits,
-                writeMode == WriteMode.ONLY ? 0 : intervalMs, unit, writeMode, parseOptions(rc.options), commandType,
-                commandStart, commandBits);
+                writeMode == WriteMode.ONLY ? 0 : intervalMs, errorPolicy,
+                millis(repeat != null ? repeat : cfg.updateUnchangedInterval), unit, writeMode,
+                parseOptions(rc.options), commandType, commandStart, commandBits);
     }
 
     private static String resolveCommandType(RegisterConfig rc, String inputType, WriteMode writeMode) {

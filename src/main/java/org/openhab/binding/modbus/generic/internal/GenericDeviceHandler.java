@@ -84,7 +84,7 @@ public class GenericDeviceHandler extends GenericWritingHandler {
         }
         try {
             blockMode = RegisterConfig.parseOption(BlockPlanner.Mode.class, "blocks", cfg.blocks);
-            errorPolicy = RegisterConfig.parseOption(ErrorPolicy.class, "errorPolicy", cfg.errorPolicy);
+            RegisterConfig.parseOption(ErrorPolicy.class, "errorPolicy", cfg.errorPolicy);
             Swap.parse(cfg.swap);
         } catch (IllegalArgumentException e) {
             updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, text("offline.invalid-option", e.getMessage()));
@@ -212,6 +212,8 @@ public class GenericDeviceHandler extends GenericWritingHandler {
             statisticsJob = null;
             verifyJobs.forEach(f -> f.cancel(false));
             verifyJobs.clear();
+            pendingWrites.values().forEach(pending -> cancel(pending.expiry));
+            pendingWrites.clear();
             writeQueue.close();
             probing = null;
         }

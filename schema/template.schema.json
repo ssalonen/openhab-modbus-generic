@@ -108,7 +108,7 @@
                 "updateUnchangedInterval": {
                   "type": "number",
                   "minimum": 0,
-                  "default": 600
+                  "default": 1
                 }
               },
               "additionalProperties": false
@@ -319,6 +319,18 @@
                               "minimum": 0,
                               "description": "Poll interval in seconds, overrides the Thing's value. 0: only at start and on REFRESH."
                             },
+                            "errorPolicy": {
+                              "enum": [
+                                "undef",
+                                "keepLast"
+                              ],
+                              "description": "Read error policy. Inherits the Thing setting when omitted."
+                            },
+                            "updateUnchangedInterval": {
+                              "type": "number",
+                              "minimum": 0,
+                              "description": "Seconds between unchanged updates. Inherits the Thing setting when omitted. 0 posts every successful read."
+                            },
                             "write": {
                               "enum": [
                                 "never",
@@ -327,6 +339,13 @@
                                 "only"
                               ],
                               "default": "never"
+                            },
+                            "writeSettleTime": {
+                              "type": "number",
+                              "minimum": 0,
+                              "multipleOf": 0.001,
+                              "default": 0,
+                              "description": "Seconds to suppress repeats of the previous state while a write is pending and again after success. Zero disables settling."
                             },
                             "commandAddress": {
                               "type": "integer",
@@ -387,6 +406,13 @@
                               "type": "boolean",
                               "default": false,
                               "description": "Read the value back after a write."
+                            },
+                            "verifyDelay": {
+                              "type": "number",
+                              "minimum": 0,
+                              "multipleOf": 0.001,
+                              "default": 0.5,
+                              "description": "Seconds to wait after a successful write before reading back the state when verify is enabled."
                             },
                             "block": {
                               "type": "string",

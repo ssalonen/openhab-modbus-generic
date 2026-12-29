@@ -16,6 +16,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.NoSuchElementException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -28,6 +29,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.binding.modbus.generic.internal.ChannelInfo.WriteMode;
 import org.openhab.binding.modbus.generic.internal.ValueCodec.BitField;
 import org.openhab.core.io.transport.modbus.AsyncModbusReadResult;
+import org.openhab.core.io.transport.modbus.AsyncModbusWriteResult;
 import org.openhab.core.io.transport.modbus.ModbusReadRequestBlueprint;
 import org.openhab.core.io.transport.modbus.ModbusRegisterArray;
 import org.openhab.core.io.transport.modbus.ModbusWriteCoilRequestBlueprint;
@@ -58,14 +60,33 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
     }
 
     /** Capture the payload before returning to the script and serialize it with channel read-modify-write cycles. */
-    boolean enqueueRawWrite(BiFunction<Integer, Integer, ModbusWriteRequestBlueprint> create) {
+    CompletableFuture<AsyncModbusWriteResult> enqueueRawWrite(
+            BiFunction<Integer, Integer, ModbusWriteRequestBlueprint> create) {
         synchronized (planLock) {
             WriteQueue queue = writeQueue;
             if (!canWriteRaw(queue)) {
-                return false;
+                return GenericActions.unavailable();
             }
             ModbusWriteRequestBlueprint write = create.apply(slaveId, writeTries());
-            return queue.add(() -> submitRawWrite(queue, write));
+            CompletableFuture<AsyncModbusWriteResult> result = new CompletableFuture<>();
+            queue.add(new WriteQueue.Step() {
+                @Override
+                public @Nullable Future<?> submit() {
+                    return submitRawWrite(queue, write, result);
+                }
+
+                @Override
+                public void discard() {
+                    result.completeExceptionally(new IllegalStateException("Write interrupted before a response"));
+                }
+            });
+            // Deliver to callers off the transport thread and outside the queue and plan locks.
+            return result.whenCompleteAsync((response, error) -> {
+                if (error != null) {
+                    logger.debug("{}: raw write at {} failed: {}", thing.getUID(), write.getReference(),
+                            error.getMessage());
+                }
+            }, scheduler);
         }
     }
 
@@ -77,23 +98,26 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
     }
 
     @Nullable
-    Future<?> submitRawWrite(WriteQueue queue, ModbusWriteRequestBlueprint write) {
+    private Future<?> submitRawWrite(WriteQueue queue, ModbusWriteRequestBlueprint write,
+            CompletableFuture<AsyncModbusWriteResult> result) {
         if (!canWriteRaw(queue)) {
             writeErrors.incrementAndGet();
+            result.completeExceptionally(new IllegalStateException("Generic Thing unavailable"));
             return null;
         }
         try {
-            return submitOneTimeWrite(write, r -> finishWrite(queue, null, writes::incrementAndGet),
-                    f -> finishWrite(queue, null, () -> rawWriteFailed(write, f.getCause())));
-        } catch (IllegalStateException e) {
-            rawWriteFailed(write, e);
+            return submitOneTimeWrite(write, r -> finishWrite(queue, null, () -> {
+                writes.incrementAndGet();
+                result.complete(r);
+            }), f -> finishWrite(queue, null, () -> {
+                writeErrors.incrementAndGet();
+                result.completeExceptionally(f.getCause());
+            }));
+        } catch (RuntimeException e) {
+            writeErrors.incrementAndGet();
+            result.completeExceptionally(e);
             return null;
         }
-    }
-
-    void rawWriteFailed(ModbusWriteRequestBlueprint write, Exception cause) {
-        writeErrors.incrementAndGet();
-        logger.debug("{}: raw write at {} failed: {}", thing.getUID(), write.getReference(), cause.getMessage());
     }
 
     @Override
@@ -113,6 +137,7 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
             refresh(ci);
             return;
         }
+        cancelSettlement(channelUID.getId());
         // the item may show the command now, so the next poll has to post the value even if it did not change
         lastStateTime.remove(ci.uid().getId());
         if (ci.writeMode() == WriteMode.NEVER) {
@@ -130,49 +155,58 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
         boolean onChange = ci.writeMode() == WriteMode.ON_CHANGE;
         try {
             BigDecimal raw = ChannelValues.toRaw(ci, command);
+            PendingWrite pending;
             BitField part = ci.writeBits();
             WriteQueue.Step next;
             Predicate<AsyncModbusReadResult> matches;
             if (part != null) {
-                next = fieldWrite(ci, queue, part, raw, command);
+                BigInteger content = ci.commandBits() != null || ci.bits() != null ? ValueCodec.encodeBits(raw, part)
+                        : ValueCodec.rawUnsigned(ValueCodec.encodeRaw(raw, ci.type()));
+                matches = ci.separateCommand() || ci.commandBits() != null ? read -> holdsCommand(ci, read, command)
+                        : read -> ValueCodec
+                                .decodeBits(ChannelValues.valueBytes(ci, read.getRequest().getReference(), read), part)
+                                .equals(content);
+                pending = beginSettlement(ci, matches);
+                next = fieldWrite(ci, queue, part, content, command, pending);
                 if (!ci.separateCommand()) {
                     // One read for both the comparison and the read-modify-write.
                     queue.add(next);
                     return;
                 }
-                matches = r -> holdsCommand(ci, r, command);
             } else if ("coil".equals(ci.commandType())) {
                 boolean value = raw.signum() != 0;
                 ModbusWriteRequestBlueprint write = new ModbusWriteCoilRequestBlueprint(slaveId, ci.commandStart(),
                         value, config.writeMultiple, writeTries());
-                next = () -> submitWrite(ci, queue, write);
                 matches = ci.separateCommand() ? r -> holdsCommand(ci, r, command)
-                        : r -> r.getBits().orElseThrow().getBit(0) == value;
+                        : r -> r.getBits().orElseThrow().getBit(ci.start() - r.getRequest().getReference()) == value;
+                pending = beginSettlement(ci, matches);
+                next = () -> submitWrite(ci, queue, write, pending);
             } else {
                 Integer factor = ci.cfg().registerFactor;
                 byte[] value = factor != null ? ValueCodec.encodeWithFactor(raw, factor, ci.type().registers)
                         : ValueCodec.encodeRaw(raw, ci.type());
                 ModbusWriteRequestBlueprint write = registerWrite(ci, value);
-                next = () -> submitWrite(ci, queue, write);
                 matches = ci.separateCommand() ? r -> holdsCommand(ci, r, command)
-                        : r -> Arrays.equals(ChannelValues.valueBytes(ci, ci.start(), r), value);
+                        : r -> Arrays.equals(ChannelValues.valueBytes(ci, r.getRequest().getReference(), r), value);
+                pending = beginSettlement(ci, matches);
+                next = () -> submitWrite(ci, queue, write, pending);
             }
-            queue.add(
-                    onChange ? () -> readThenWrite(ci, queue, readRequest(ci), r -> matches.test(r) ? null : next, next)
-                            : next);
+            queue.add(onChange
+                    ? () -> readThenWrite(ci, queue, pending, readRequest(ci), r -> matches.test(r) ? null : next, next)
+                    : next);
         } catch (IllegalArgumentException | ArithmeticException e) {
             logger.warn("{}: cannot write {}: {}", channelUID, command, e.getMessage());
+            cancelSettlement(channelUID.getId());
             writeFailed(ci);
         }
     }
 
     /** Reads the destination registers just before updating the selected bits, even for write-only channels. */
-    WriteQueue.Step fieldWrite(ChannelInfo ci, WriteQueue queue, BitField part, BigDecimal raw, Command command) {
-        BigInteger content = ci.commandBits() != null || ci.bits() != null ? ValueCodec.encodeBits(raw, part)
-                : ValueCodec.rawUnsigned(ValueCodec.encodeRaw(raw, ci.type()));
+    WriteQueue.Step fieldWrite(ChannelInfo ci, WriteQueue queue, BitField part, BigInteger content, Command command,
+            @Nullable PendingWrite pending) {
         ModbusReadRequestBlueprint target = new ModbusReadRequestBlueprint(slaveId,
                 ChannelInfo.functionCode(ci.commandType()), ci.commandStart(), ci.type().registers, config.maxTries);
-        return () -> readThenWrite(ci, queue, target, r -> {
+        return () -> readThenWrite(ci, queue, pending, target, r -> {
             byte[] bytes = r.getRegisters().orElseThrow().getBytes();
             if (bytes.length != ci.type().registers * 2) {
                 throw new IllegalArgumentException("incomplete command register read");
@@ -184,7 +218,7 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
                 return null;
             }
             ModbusWriteRequestBlueprint write = registerWrite(ci, updated);
-            return () -> submitWrite(ci, queue, write);
+            return () -> submitWrite(ci, queue, write, pending);
         }, null);
     }
 
@@ -195,8 +229,9 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
      * @param ifUnreadable continue after a failed comparison, but never after a failed read-modify-write read
      */
     @Nullable
-    Future<?> readThenWrite(ChannelInfo ci, WriteQueue queue, ModbusReadRequestBlueprint request,
-            Function<AsyncModbusReadResult, WriteQueue.@Nullable Step> decide, WriteQueue.@Nullable Step ifUnreadable) {
+    Future<?> readThenWrite(ChannelInfo ci, WriteQueue queue, @Nullable PendingWrite pending,
+            ModbusReadRequestBlueprint request, Function<AsyncModbusReadResult, WriteQueue.@Nullable Step> decide,
+            WriteQueue.@Nullable Step ifUnreadable) {
         if (planOf(ci) == null) {
             return null;
         }
@@ -206,42 +241,48 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
                 try {
                     next = decide.apply(r);
                 } catch (IllegalArgumentException | NoSuchElementException | IndexOutOfBoundsException e) {
-                    notWritten(ci, e);
+                    notWritten(ci, pending, e);
                     return null;
                 }
                 if (next == null) {
+                    if (pending != null && pendingWrites.remove(ci.uid().getId(), pending)) {
+                        // This comparison read already contains the requested state.
+                        acceptRead(ci, ci.start(), r);
+                    }
                     writesSkipped.incrementAndGet();
                     logger.debug("{}: device already holds the value, write skipped", ci.uid());
                 }
                 return next;
             }), f -> completeStep(queue, ci, () -> {
                 if (ifUnreadable == null) {
-                    notWritten(ci, f.getCause());
+                    notWritten(ci, pending, f.getCause());
                 }
                 return ifUnreadable;
             }));
         } catch (IllegalStateException e) {
-            notWritten(ci, e);
+            notWritten(ci, pending, e);
             return null;
         }
     }
 
     @Nullable
-    Future<?> submitWrite(ChannelInfo ci, WriteQueue queue, ModbusWriteRequestBlueprint write) {
+    Future<?> submitWrite(ChannelInfo ci, WriteQueue queue, ModbusWriteRequestBlueprint write,
+            @Nullable PendingWrite pending) {
         if (planOf(ci) == null) {
             return null;
         }
         try {
             return submitOneTimeWrite(write, r -> finishWrite(queue, ci, () -> {
                 writes.incrementAndGet();
+                settle(ci, pending);
                 stamp(ci, Event.WRITE_SUCCESS);
                 if (ci.cfg().verify) {
                     scheduleVerify(ci);
                 }
-            }), f -> finishWrite(queue, ci, () -> notWritten(ci, f.getCause())));
+            }), f -> finishWrite(queue, ci, () -> notWritten(ci, pending, f.getCause())));
         } catch (IllegalStateException e) {
             // the bridge is gone
-            notWritten(ci, e);
+            notWritten(ci, pending, e);
             return null;
         }
     }
@@ -272,7 +313,8 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
         });
     }
 
-    void notWritten(ChannelInfo ci, Exception cause) {
+    void notWritten(ChannelInfo ci, @Nullable PendingWrite pending, Exception cause) {
+        pendingWrites.remove(ci.uid().getId(), pending);
         logger.debug("{}: not written: {}", ci.uid(), cause.getMessage());
         writeFailed(ci);
     }
@@ -286,7 +328,8 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
 
     void scheduleVerify(ChannelInfo ci) {
         verifyJobs.removeIf(Future::isDone);
-        verifyJobs.add(scheduler.schedule(() -> refresh(ci), VERIFY_DELAY_MS, TimeUnit.MILLISECONDS));
+        verifyJobs.add(
+                scheduler.schedule(() -> refresh(ci), ChannelInfo.millis(ci.cfg().verifyDelay), TimeUnit.MILLISECONDS));
     }
 
     /** Uses function 6 for one register and 16 for several. */
@@ -301,7 +344,7 @@ abstract class GenericWritingHandler extends GenericPollingHandler {
      * of state and command can differ.
      */
     boolean holdsCommand(ChannelInfo ci, AsyncModbusReadResult result, Command command) {
-        State state = decodeOrUndef(ci, ci.start(), result);
+        State state = decodeOrUndef(ci, result.getRequest().getReference(), result);
         if (command instanceof OnOffType) {
             return state.equals(command);
         }
