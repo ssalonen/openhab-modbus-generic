@@ -307,6 +307,34 @@ class GenericDeviceHandlerTest {
     }
 
     @Test
+    void rejectsReadsPastTheLastRegister() {
+        RecordingHandler h = start(Map.of(), channel("last", "number", Map.of("address", 65535)),
+                channel("wide", "number", Map.of("address", 65535, "dataType", "int32")),
+                channel("text", "string", Map.of("address", 65534, "dataType", "string", "count", 3)));
+
+        assertEquals(1, h.polls.size());
+        Poll poll = h.polls.getFirst();
+        assertEquals(65535, poll.request().getReference());
+        assertEquals(1, poll.request().getDataLength());
+        poll.callback().handle(registers(poll.request(), 42));
+        assertEquals(ThingStatus.ONLINE, h.getThing().getStatus());
+        String description = String.valueOf(h.getThing().getStatusInfo().getDescription());
+        assertTrue(description.contains("wide: read extends beyond address 65535"), description);
+        assertTrue(description.contains("text: read extends beyond address 65535"), description);
+    }
+
+    @Test
+    void allowsOneBasedReadEndingAtTheLastRegister() {
+        RecordingHandler h = start(Map.of("addressing", 1),
+                channel("wide", "number", Map.of("address", 65535, "dataType", "int32")));
+
+        assertEquals(1, h.polls.size());
+        Poll poll = h.polls.getFirst();
+        assertEquals(65534, poll.request().getReference());
+        assertEquals(2, poll.request().getDataLength());
+    }
+
+    @Test
     void wrongOptionsAreReportedByName() {
         RecordingHandler h = start(Map.of(), channel("a", "number", Map.of("address", 1, "dataType", "int17")),
                 channel("b", "string", Map.of("address", 1, "dataType", "string", "count", 126)));
@@ -1405,6 +1433,43 @@ class GenericDeviceHandlerTest {
         assertEquals(20, h.oneTimePolls.getLast().request().getReference());
         answerRead(h, 2, 0x40);
         assertEquals(0x44, h.writes.getLast().register(0));
+    }
+
+    @Test
+    void rejectsInvalidVerifyDelay() {
+        RecordingHandler h = start(Map.of(), channel("negative", "number", Map.of("address", 1, "verifyDelay", -1)),
+                channel("fraction", "number", Map.of("address", 2, "verifyDelay", new BigDecimal("0.0001"))),
+                channel("overflow", "number", Map.of("address", 3, "verifyDelay", Long.MAX_VALUE)));
+        assertTrue(h.polls.isEmpty());
+        assertTrue(h.getThing().getStatusInfo().toString().contains("verifyDelay"));
+    }
+
+    @Test
+    void verificationDelayStartsOnSuccessAndDoesNotHoldTheQueue() {
+        RecordingHandler h = start(Map.of(),
+                channel("slow", "number", Map.of("address", 10, "write", "always", "verify", true, "verifyDelay", 60)),
+                channel("fast", "number", Map.of("address", 20, "write", "always", "verify", true, "verifyDelay", 0)),
+                channel("off", "number", Map.of("address", 30, "write", "always", "verifyDelay", 0)));
+        command(h, "slow", "1");
+        command(h, "fast", "2");
+        command(h, "off", "3");
+        assertTrue(h.verifyJobs.isEmpty());
+        h.writes.getFirst().succeed();
+        assertTrue(h.verifyJobs.iterator().next().getDelay(java.util.concurrent.TimeUnit.SECONDS) > 50);
+        h.writes.get(1).succeed();
+        h.writes.get(2).succeed();
+        waitFor(() -> !h.oneTimePolls.isEmpty());
+        assertEquals(20, h.oneTimePolls.getFirst().request().getReference());
+        assertEquals(2, h.verifyJobs.size());
+    }
+
+    @Test
+    void verificationDelayDefaultsToHalfASecondAndAcceptsMilliseconds() {
+        RecordingHandler h = start(Map.of(), channel("default", "number", Map.of("address", 1)),
+                channel("custom", "number", Map.of("address", 2, "verifyDelay", new BigDecimal("1.125"))));
+        Plan plan = Objects.requireNonNull(h.plan);
+        assertEquals(500, ChannelInfo.millis(plan.channels.get("default").cfg().verifyDelay));
+        assertEquals(1125, ChannelInfo.millis(plan.channels.get("custom").cfg().verifyDelay));
     }
 
     @Test

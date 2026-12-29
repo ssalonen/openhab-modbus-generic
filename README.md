@@ -141,6 +141,7 @@ All channel types except `timestamp` share these parameters:
 | `step`              | decimal |         | Commands are rounded to a multiple of `step`, counted from `min` or 0, in the same units. If empty, no rounding. |
 | `options`           | text    |         | Values with a meaning, e.g. `1=Standby,3=Comfort`, after `scale` and `offset`, see [Options](#options). |
 | `verify`            | boolean | false   | Read the register again after a write.                                                                                           |
+| `verifyDelay`       | decimal | 0.5     | Seconds to wait after a successful write before reading back the state when verify is enabled. |
 | `block`             | text    |         | Name of a read block. Channels with the same name are read together, `none` reads the channel alone. Channels with another `scanInterval` get a request of their own under the same name. |
 
 ### Keeping Reads Away from a Command Register
@@ -254,6 +255,53 @@ When a Thing is reinitialized, pending commands are discarded and late responses
 A command already sent to the device can still take effect.
 Relinking an Item keeps in-flight commands for unchanged channels.
 
+#### Dimmer with a range of 0 to 255
+
+A lamp stores its brightness in holding register 4700, from 0 (off) to 255 (full brightness).
+Add this channel under `channels` on the Generic Thing and link it to a Dimmer Item.
+
+```yaml
+brightness:
+  itemType: Dimmer
+  config:
+    address: 4700
+    dataType: uint16
+    scale: 0.39215686  # 100 / 255 converts 0–255 to 0–100%
+    precision: 0
+    write: always
+```
+
+On read, `scale` converts the register value to a percentage (100 divided by 255) and `precision: 0` rounds it to a whole percent.
+For example, 128 reads as 50%.
+On write, the binding divides the percentage by the same scale and rounds to the nearest integer.
+A command of 50% writes 128, `ON` writes 255 and `OFF` writes 0.
+
+### Delayed readback
+
+Use delayed readback when a controller [takes several seconds to update a setpoint](https://community.openhab.org/t/165073) and the channel has no periodic poll.
+This example under `channels` assumes the controller needs up to eight seconds to apply a power limit.
+Replace address 100 with the register for your device.
+
+```yaml
+power-limit:
+  itemType: Number
+  config: { address: 100, scanInterval: 0, write: always, verify: true, verifyDelay: 8 }
+```
+
+The binding reads the linked channel at startup.
+After a successful write response, it waits eight seconds and requests one fresh reading.
+For example, if the previous limit was 50 and the controller applies 80 after six seconds, the default half-second read would still return 50.
+With periodic polling disabled, that old reading could remain visible until a REFRESH or another write.
+The eight-second read returns 80 in this example.
+If the controller still reports 50, the binding publishes 50 without comparing values or retrying.
+
+The delay leaves the write queue free.
+If periodic polling is enabled, earlier polls can still publish the previous value.
+When frequent polls already give timely feedback, leave `verify` disabled to avoid an extra request.
+The default is 0.5 seconds.
+Use 0 for immediate readback or a fractional number of seconds in millisecond steps.
+No verification read is made for a skipped or failed write, a write-only channel or a raw action.
+
 ### Raw Writes from Scripts
 
 For devices that need a specific Modbus function or several values in one request, use the actions of the Generic Thing.
@@ -310,6 +358,83 @@ A return value of `true` means the request was queued for asynchronous execution
 Check the device separately to confirm the result.
 The action returns `false` if the Thing is unavailable or immediate submission fails.
 Invalid addresses, lengths and register values throw `IllegalArgumentException`.
+
+#### Route roller shutter commands to two registers
+
+The [legacy Modbus roller shutter example](https://www.openhab.org/addons/bindings/modbus/#rollershutter-example) reads the position (0–100%) from holding register 0.
+The controller takes direction commands on register 1 and motion commands on register 2.
+Since a channel has only one `commandAddress`, keep the position channel read-only and let a JavaScript Scripting rule choose the destination.
+
+In `conf/yaml/rollershutter.yaml`, poll only the position once per second.
+Replace the example host, port and unit ID with those of your controller.
+
+```yaml
+version: 1
+things:
+  modbus:tcp:shutters:
+    isBridge: true
+    config: { host: "127.0.0.1", port: 502, id: 1 }
+  modbus:generic:shutters:livingroom:
+    bridge: modbus:tcp:shutters
+    config: { scanInterval: 1 }
+    channels:
+      position:
+        itemType: Rollershutter
+        config: { address: 0, inputType: holding, dataType: int16, write: never }
+```
+
+In `conf/items/rollershutter.items`, disable automatic updates so the Item shows the position reported by the controller.
+
+```java
+Rollershutter LivingRoomShutter "Living room shutter [%d %%]" { channel="modbus:generic:shutters:livingroom:position", autoupdate="false" }
+```
+
+Save the rule in `conf/automation/js/rollershutter.js`.
+Each recognized command queues one FC06 write.
+The action takes unsigned words, so `DOWN` sends `0xffff` (65535) for the signed 16-bit value −1.
+Percentage commands and other unrecognized commands cause no write.
+
+```javascript
+const commands = new Map([
+  ['UP',   [1, 1]],
+  ['DOWN', [1, 0xffff]],
+  ['MOVE', [2, 1]],
+  ['STOP', [2, 0]]
+]);
+
+rules.JSRule({
+  name: 'Control the living room shutter',
+  triggers: [triggers.ItemCommandTrigger('LivingRoomShutter')],
+  execute: event => {
+    const command = String(event.receivedCommand);
+    const target = commands.get(command);
+    if (!target) return;
+
+    const [address, value] = target;
+    const shutter = actions.get('modbus', 'modbus:generic:shutters:livingroom');
+    if (!shutter || !shutter.writeHoldingRegister(address, value)) {
+      console.warn('Could not queue shutter command ' + command);
+    }
+  }
+});
+```
+
+In Main UI, add a row of [buttons](https://www.openhab.org/docs/ui/components/oh-button.html) to a layout page.
+Paste this YAML into the row's component editor to send all four commands to the same Item.
+
+```yaml
+component: f7-row
+slots:
+  default:
+    - component: oh-button
+      config: { text: Up, action: command, actionItem: LivingRoomShutter, actionCommand: UP }
+    - component: oh-button
+      config: { text: Stop, action: command, actionItem: LivingRoomShutter, actionCommand: STOP }
+    - component: oh-button
+      config: { text: Down, action: command, actionItem: LivingRoomShutter, actionCommand: DOWN }
+    - component: oh-button
+      config: { text: Move, action: command, actionItem: LivingRoomShutter, actionCommand: MOVE }
+```
 
 ### Options
 
