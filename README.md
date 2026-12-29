@@ -141,6 +141,7 @@ All channel types except `timestamp` share these parameters:
 | `step`              | decimal |         | Commands are rounded to a multiple of `step`, counted from `min` or 0, in the same units. If empty, no rounding. |
 | `options`           | text    |         | Values with a meaning, e.g. `1=Standby,3=Comfort`, after `scale` and `offset`, see [Options](#options). |
 | `verify`            | boolean | false   | Read the register again after a write.                                                                                           |
+| `verifyDelay`       | decimal | 0.5     | Seconds to wait after a successful write before reading back the state when verify is enabled. |
 | `block`             | text    |         | Name of a read block. Channels with the same name are read together, `none` reads the channel alone. Channels with another `scanInterval` get a request of their own under the same name. |
 
 ### Keeping Reads Away from a Command Register
@@ -254,6 +255,32 @@ When a Thing is reinitialized, pending commands are discarded and late responses
 A command already sent to the device can still take effect.
 Relinking an Item keeps in-flight commands for unchanged channels.
 
+### Delayed readback
+
+Use delayed readback when a controller [takes several seconds to update a setpoint](https://community.openhab.org/t/165073) and the channel has no periodic poll.
+This example under `channels` assumes the controller needs up to eight seconds to apply a power limit.
+Replace address 100 with the register for your device.
+
+```yaml
+power-limit:
+  itemType: Number
+  config: { address: 100, scanInterval: 0, write: always, verify: true, verifyDelay: 8 }
+```
+
+The binding reads the linked channel at startup.
+After a successful write response, it waits eight seconds and requests one fresh reading.
+For example, if the previous limit was 50 and the controller applies 80 after six seconds, the default half-second read would still return 50.
+With periodic polling disabled, that old reading could remain visible until a REFRESH or another write.
+The eight-second read returns 80 in this example.
+If the controller still reports 50, the binding publishes 50 without comparing values or retrying.
+
+The delay leaves the write queue free.
+If periodic polling is enabled, earlier polls can still publish the previous value.
+When frequent polls already give timely feedback, leave `verify` disabled to avoid an extra request.
+The default is 0.5 seconds.
+Use 0 for immediate readback or a fractional number of seconds in millisecond steps.
+No verification read is made for a skipped or failed write, a write-only channel or a raw action.
+
 ### Raw Writes from Scripts
 
 For devices that need a specific Modbus function or several values in one request, use the actions of the Generic Thing.
@@ -280,36 +307,163 @@ A successful raw write does not trigger a read or post channel states or timesta
 Linked readable channels update on their next scheduled poll or when their Items receive a `REFRESH` command.
 With `scanInterval: 0`, use `REFRESH` after the device has applied the change.
 
-#### Set a lighting schedule with one request
+#### Wait for the response before sending another write
 
-Suppose a lighting controller accepts the start and end of its daily lighting period only as a pair.
-Holding registers 100 and 101 store minutes since midnight.
+Each action returns a Java `CompletableFuture<AsyncModbusWriteResult>`.
+If you previously checked a boolean return value, update the rule before upgrading.
+Even a failed future is truthy in JavaScript.
+Invalid addresses, lengths and register values still throw `IllegalArgumentException` immediately.
+
+On success, `result.getRequest().getReference()` gives the address and `result.getResponse().getFunctionCode()` gives the response function.
+The response confirms the protocol operation.
+Read the device separately if the next step requires a physical state change.
+
+An unavailable Thing or a discarded request completes the future exceptionally with `IllegalStateException`.
+A transport failure preserves the original cause after the configured attempts.
+For a Modbus exception response, use `getExceptionCode()` on the cause.
+A timeout or disconnect can leave the outcome unknown.
+Cancelling or timing out the returned future does not withdraw the write.
+
+#### Set a lighting schedule and enable it
+
+Suppose a lighting controller stores the start and end of its daily lighting period in holding registers 100 and 101 as minutes since midnight.
 For 07:30 to 19:00, send 450 and 1140 in one FC16 request.
-Use the UID of the Generic Thing in your JavaScript Scripting rule and check the addresses against your device manual.
+Enable the schedule on coil 8 only after the controller acknowledges the pair.
+Use your Generic Thing UID and check the addresses against your device manual.
+
+In openHAB 5.3 JS Scripting, awaiting a Java future directly continues before the response arrives.
+Use a script timer to check completion without blocking a rule thread or calling JavaScript from a Java completion thread.
+This helper checks local memory every 25 ms and sends no extra Modbus requests.
 
 ```javascript
-const lights = actions.get('modbus', 'modbus:generic:plant:lights');
-const schedule = Java.to([7 * 60 + 30, 19 * 60], 'int[]');
-if (!lights || !lights.writeHoldingRegisters(100, schedule)) {
-  console.warn('Could not queue the lighting schedule');
+function toPromise(future) {
+  const TimeUnit = Java.type('java.util.concurrent.TimeUnit');
+  future.orTimeout(10, TimeUnit.SECONDS);
+  return new Promise((resolve, reject) => {
+    function check() {
+      if (!future.isDone()) {
+        setTimeout(check, 25);
+        return;
+      }
+      try {
+        resolve(future.getNow(null));
+      } catch (error) {
+        reject(error.getCause?.() ?? error);
+      }
+    }
+    check();
+  });
 }
+
+async function enableSchedule() {
+  const lights = actions.get('modbus', 'modbus:generic:plant:lights');
+  if (!lights) throw new Error('Lighting controller unavailable');
+  const schedule = Java.to([7 * 60 + 30, 19 * 60], 'int[]');
+  await toPromise(lights.writeHoldingRegisters(100, schedule));
+  await toPromise(lights.writeCoil(8, true));
+}
+
+enableSchedule().catch(error => {
+  const code = error.getExceptionCode?.();
+  console.warn(code === undefined ? String(error) : 'Modbus exception ' + code);
+});
 ```
+
+The example allows ten seconds per write including queueing and retries.
+Adjust this for your device.
+The rule returns while the sequence is pending.
+Other commands and later invocations can interleave with these two writes.
 
 #### Select the required function code
 
-Suppose the controller also has an indicator on coil 8 and stores brightness from 0 to 100 in holding register 110.
+Suppose the controller also has an indicator on coil 9 and stores brightness from 0 to 100 in holding register 110.
 With the same `lights` object, choose the call specified by the device manual for each operation.
 Each row is an independent example.
 
 | Operation | Single write | Multiple write with one value |
 |---|---|---|
-| Turn on the indicator | `lights.writeCoil(8, true)` (FC05) | `lights.writeCoils(8, Java.to([true], 'boolean[]'))` (FC15) |
+| Turn on the indicator | `lights.writeCoil(9, true)` (FC05) | `lights.writeCoils(9, Java.to([true], 'boolean[]'))` (FC15) |
 | Set brightness to 60% | `lights.writeHoldingRegister(110, 60)` (FC06) | `lights.writeHoldingRegisters(110, Java.to([60], 'int[]'))` (FC16) |
 
-A return value of `true` means the request was queued for asynchronous execution.
-Check the device separately to confirm the result.
-The action returns `false` if the Thing is unavailable or immediate submission fails.
-Invalid addresses, lengths and register values throw `IllegalArgumentException`.
+#### Route roller shutter commands to two registers
+
+The [legacy Modbus roller shutter example](https://www.openhab.org/addons/bindings/modbus/#rollershutter-example) reads the position (0–100%) from holding register 0.
+The controller takes direction commands on register 1 and motion commands on register 2.
+Since a channel has only one `commandAddress`, keep the position channel read-only and let a JavaScript Scripting rule choose the destination.
+
+In `conf/yaml/rollershutter.yaml`, poll only the position once per second.
+Replace the example host, port and unit ID with those of your controller.
+
+```yaml
+version: 1
+things:
+  modbus:tcp:shutters:
+    isBridge: true
+    config: { host: "127.0.0.1", port: 502, id: 1 }
+  modbus:generic:shutters:livingroom:
+    bridge: modbus:tcp:shutters
+    config: { scanInterval: 1 }
+    channels:
+      position:
+        itemType: Rollershutter
+        config: { address: 0, inputType: holding, dataType: int16, write: never }
+```
+
+In `conf/items/rollershutter.items`, disable automatic updates so the Item shows the position reported by the controller.
+
+```java
+Rollershutter LivingRoomShutter "Living room shutter [%d %%]" { channel="modbus:generic:shutters:livingroom:position", autoupdate="false" }
+```
+
+Save the `toPromise` helper above and this rule in `conf/automation/js/rollershutter.js`.
+Each recognized command queues one FC06 write.
+The action takes unsigned words, so `DOWN` sends `0xffff` (65535) for the signed 16-bit value −1.
+Percentage commands and other unrecognized commands cause no write.
+
+```javascript
+const commands = new Map([
+  ['UP',   [1, 1]],
+  ['DOWN', [1, 0xffff]],
+  ['MOVE', [2, 1]],
+  ['STOP', [2, 0]]
+]);
+
+rules.JSRule({
+  name: 'Control the living room shutter',
+  triggers: [triggers.ItemCommandTrigger('LivingRoomShutter')],
+  execute: event => {
+    const command = String(event.receivedCommand);
+    const target = commands.get(command);
+    if (!target) return;
+
+    const [address, value] = target;
+    const shutter = actions.get('modbus', 'modbus:generic:shutters:livingroom');
+    if (!shutter) {
+      console.warn('Shutter actions unavailable');
+      return;
+    }
+    toPromise(shutter.writeHoldingRegister(address, value))
+      .catch(error => console.warn('Shutter command ' + command + ' failed: ' + error));
+  }
+});
+```
+
+In Main UI, add a row of [buttons](https://www.openhab.org/docs/ui/components/oh-button.html) to a layout page.
+Paste this YAML into the row's component editor to send all four commands to the same Item.
+
+```yaml
+component: f7-row
+slots:
+  default:
+    - component: oh-button
+      config: { text: Up, action: command, actionItem: LivingRoomShutter, actionCommand: UP }
+    - component: oh-button
+      config: { text: Stop, action: command, actionItem: LivingRoomShutter, actionCommand: STOP }
+    - component: oh-button
+      config: { text: Down, action: command, actionItem: LivingRoomShutter, actionCommand: DOWN }
+    - component: oh-button
+      config: { text: Move, action: command, actionItem: LivingRoomShutter, actionCommand: MOVE }
+```
 
 ### Options
 

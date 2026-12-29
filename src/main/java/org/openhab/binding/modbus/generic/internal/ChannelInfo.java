@@ -134,11 +134,18 @@ record ChannelInfo(ChannelUID uid, Kind kind, Map<String, Object> properties, Re
         }
         DataType type = DataType.parse(rc.dataType);
         int length = BlockPlanner.isBitType(inputType) ? 1 : ValueCodec.registerCount(type, rc.count);
+        if (start > 65536 - length) {
+            throw new IllegalArgumentException("read extends beyond address 65535");
+        }
         String swap = rc.swap;
         BigDecimal interval = rc.scanInterval;
         long intervalMs = millis(interval != null ? interval : cfg.scanInterval);
         if (intervalMs < MIN_INTERVAL_MS && (interval != null ? interval : cfg.scanInterval).signum() != 0) {
             throw new IllegalArgumentException("scanInterval must be 0 or at least 0.01");
+        }
+        if (rc.verifyDelay.signum() < 0 || rc.verifyDelay.compareTo(BigDecimal.valueOf(Long.MAX_VALUE, 3)) > 0
+                || rc.verifyDelay.stripTrailingZeros().scale() > 3) {
+            throw new IllegalArgumentException("verifyDelay must be non-negative with millisecond precision");
         }
         WriteMode writeMode = WriteMode.parse(rc.write);
         Unit<?> unit = null;
