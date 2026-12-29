@@ -69,6 +69,8 @@ public class RegisterConfig {
     public @Nullable BigDecimal stateOn;
     /** Poll interval in seconds, 0 polls only on a refresh command; null means the Thing default. */
     public @Nullable BigDecimal scanInterval;
+    public @Nullable String errorPolicy;
+    public @Nullable BigDecimal updateUnchangedInterval;
     /** never, always, on-change or only. */
     public String write = "never";
     /**
@@ -97,6 +99,8 @@ public class RegisterConfig {
     public @Nullable String options;
     /** Read the value back after a successful write. */
     public boolean verify = false;
+    /** Seconds to wait after a successful write before reading back the state when verify is enabled. */
+    public BigDecimal verifyDelay = new BigDecimal("0.5");
     /** A name forces channels into one request, {@code none} forces a request of its own. */
     public @Nullable String block;
 

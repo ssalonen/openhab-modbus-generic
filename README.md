@@ -83,8 +83,8 @@ With `expect`, a template checks after the start that it fits the connected devi
 | `maxTries`                | integer | 3       | Tries per request.                                                                                           |
 | `writeMaxTries`           | integer |         | Tries per write. If empty, `maxTries` is used.                                                               |
 | `writeMultiple`           | boolean | false   | Write single coils and registers with function 15 and 16 instead of 5 and 6.                                 |
-| `errorPolicy`             | text    | undef   | Value of a channel that cannot be read: `undef` or `keepLast`. With `undef`, all channels become UNDEF when the Thing goes OFFLINE. |
-| `updateUnchangedInterval` | decimal | 600     | Seconds after which an unchanged value is posted again. `0`: after every poll.                               |
+| `errorPolicy`             | text    | undef   | Default for failed reads. `undef` posts UNDEF when a block fails or the device goes offline. `keepLast` leaves the value alone. |
+| `updateUnchangedInterval` | decimal | 1       | Minimum seconds between unchanged updates. `0` posts every successful poll.                               |
 
 The Thing and individual channels accept `scanInterval` in seconds with millisecond steps.
 For example, set the Thing to `5` and a fast power channel to `0.125` to poll that channel every 125 ms.
@@ -129,6 +129,8 @@ All channel types except `timestamp` share these parameters:
 | `commandOff`        | decimal |         | Raw value written for `OFF`. If empty, `0`.                                                                                      |
 | `stateOn`           | decimal |         | Raw value read as `ON` or `OPEN`. If empty, `commandOn` if one of the two values above is set and neither `commandAddress` nor `commandBit` is set, otherwise every value except `0`. |
 | `scanInterval`      | decimal |         | Poll interval in seconds; overrides the Thing's value. `0`: read once at the start and on a `REFRESH` command.                   |
+| `errorPolicy`       | text    | Thing   | Override the Thing's read error policy with `undef` or `keepLast`. |
+| `updateUnchangedInterval` | decimal | Thing   | Seconds before repeating an unchanged value. Set to `0` to post every successful poll. |
 | `write`             | text    | never   | `never`, `always`, `on-change`, `only` (see [Writing](#writing)).                                                                |
 | `commandAddress`    | integer |         | Address for commands. Required when changing tables. See [Different Registers for State and Command](#different-registers-for-state-and-command). |
 | `commandType`       | text    | auto    | Write table. Use `holding` or `coil` to override the table inferred from `inputType`. |
@@ -141,7 +143,49 @@ All channel types except `timestamp` share these parameters:
 | `step`              | decimal |         | Commands are rounded to a multiple of `step`, counted from `min` or 0, in the same units. If empty, no rounding. |
 | `options`           | text    |         | Values with a meaning, e.g. `1=Standby,3=Comfort`, after `scale` and `offset`, see [Options](#options). |
 | `verify`            | boolean | false   | Read the register again after a write.                                                                                           |
+| `verifyDelay`       | decimal | 0.5     | Seconds to wait after a successful write before reading back the state when verify is enabled. |
 | `block`             | text    |         | Name of a read block. Channels with the same name are read together, `none` reads the channel alone. Channels with another `scanInterval` get a request of their own under the same name. |
+
+### Expiring a Slow-Changing Reading
+
+Each register channel inherits both settings independently.
+The Thing defaults to `errorPolicy: undef` and `updateUnchangedInterval: 1` (one second).
+An unchanged value is posted on the first successful poll at least one second after the last update.
+Changed values are posted immediately.
+This setting does not change the polling frequency.
+To keep the previous ten-minute interval, set `updateUnchangedInterval: 600` on the Thing.
+Channels in the same read block can use different settings.
+
+For example, a tank level may stay constant all day.
+On an existing TCP bridge named `plant`, poll every five seconds and allow a minute without updates before the level becomes UNDEF.
+The pump speed uses the Thing defaults.
+
+```yaml
+version: 1
+things:
+  modbus:generic:plant:tank:
+    bridge: modbus:tcp:plant
+    config: { scanInterval: 5 }
+    channels:
+      level:
+        itemType: Number
+        config: { address: 100, errorPolicy: keepLast, updateUnchangedInterval: 0 }
+      speed:
+        itemType: Number
+        config: { address: 101 }
+items:
+  TankLevel:
+    type: Number
+    channel: modbus:generic:plant:tank:level
+    metadata:
+      expire: { value: "1m" }
+```
+
+Every successful poll updates `TankLevel`, even when the value is unchanged.
+Setting the interval to `0` keeps this true even if you later poll faster than once a second.
+With `keepLast`, a failed read leaves the Item alone even if the Thing goes OFFLINE.
+Choose an expiry longer than the expected time between updates, including retries.
+Expire runs on the Item, so updates from other sources and, by default, commands can also restart the timer.
 
 ### Keeping Reads Away from a Command Register
 
@@ -254,6 +298,32 @@ When a Thing is reinitialized, pending commands are discarded and late responses
 A command already sent to the device can still take effect.
 Relinking an Item keeps in-flight commands for unchanged channels.
 
+### Delayed readback
+
+Use delayed readback when a controller [takes several seconds to update a setpoint](https://community.openhab.org/t/165073) and the channel has no periodic poll.
+This example under `channels` assumes the controller needs up to eight seconds to apply a power limit.
+Replace address 100 with the register for your device.
+
+```yaml
+power-limit:
+  itemType: Number
+  config: { address: 100, scanInterval: 0, write: always, verify: true, verifyDelay: 8 }
+```
+
+The binding reads the linked channel at startup.
+After a successful write response, it waits eight seconds and requests one fresh reading.
+For example, if the previous limit was 50 and the controller applies 80 after six seconds, the default half-second read would still return 50.
+With periodic polling disabled, that old reading could remain visible until a REFRESH or another write.
+The eight-second read returns 80 in this example.
+If the controller still reports 50, the binding publishes 50 without comparing values or retrying.
+
+The delay leaves the write queue free.
+If periodic polling is enabled, earlier polls can still publish the previous value.
+When frequent polls already give timely feedback, leave `verify` disabled to avoid an extra request.
+The default is 0.5 seconds.
+Use 0 for immediate readback or a fractional number of seconds in millisecond steps.
+No verification read is made for a skipped or failed write, a write-only channel or a raw action.
+
 ### Raw Writes from Scripts
 
 For devices that need a specific Modbus function or several values in one request, use the actions of the Generic Thing.
@@ -310,6 +380,83 @@ A return value of `true` means the request was queued for asynchronous execution
 Check the device separately to confirm the result.
 The action returns `false` if the Thing is unavailable or immediate submission fails.
 Invalid addresses, lengths and register values throw `IllegalArgumentException`.
+
+#### Route roller shutter commands to two registers
+
+The [legacy Modbus roller shutter example](https://www.openhab.org/addons/bindings/modbus/#rollershutter-example) reads the position (0–100%) from holding register 0.
+The controller takes direction commands on register 1 and motion commands on register 2.
+Since a channel has only one `commandAddress`, keep the position channel read-only and let a JavaScript Scripting rule choose the destination.
+
+In `conf/yaml/rollershutter.yaml`, poll only the position once per second.
+Replace the example host, port and unit ID with those of your controller.
+
+```yaml
+version: 1
+things:
+  modbus:tcp:shutters:
+    isBridge: true
+    config: { host: "127.0.0.1", port: 502, id: 1 }
+  modbus:generic:shutters:livingroom:
+    bridge: modbus:tcp:shutters
+    config: { scanInterval: 1 }
+    channels:
+      position:
+        itemType: Rollershutter
+        config: { address: 0, inputType: holding, dataType: int16, write: never }
+```
+
+In `conf/items/rollershutter.items`, disable automatic updates so the Item shows the position reported by the controller.
+
+```java
+Rollershutter LivingRoomShutter "Living room shutter [%d %%]" { channel="modbus:generic:shutters:livingroom:position", autoupdate="false" }
+```
+
+Save the rule in `conf/automation/js/rollershutter.js`.
+Each recognized command queues one FC06 write.
+The action takes unsigned words, so `DOWN` sends `0xffff` (65535) for the signed 16-bit value −1.
+Percentage commands and other unrecognized commands cause no write.
+
+```javascript
+const commands = new Map([
+  ['UP',   [1, 1]],
+  ['DOWN', [1, 0xffff]],
+  ['MOVE', [2, 1]],
+  ['STOP', [2, 0]]
+]);
+
+rules.JSRule({
+  name: 'Control the living room shutter',
+  triggers: [triggers.ItemCommandTrigger('LivingRoomShutter')],
+  execute: event => {
+    const command = String(event.receivedCommand);
+    const target = commands.get(command);
+    if (!target) return;
+
+    const [address, value] = target;
+    const shutter = actions.get('modbus', 'modbus:generic:shutters:livingroom');
+    if (!shutter || !shutter.writeHoldingRegister(address, value)) {
+      console.warn('Could not queue shutter command ' + command);
+    }
+  }
+});
+```
+
+In Main UI, add a row of [buttons](https://www.openhab.org/docs/ui/components/oh-button.html) to a layout page.
+Paste this YAML into the row's component editor to send all four commands to the same Item.
+
+```yaml
+component: f7-row
+slots:
+  default:
+    - component: oh-button
+      config: { text: Up, action: command, actionItem: LivingRoomShutter, actionCommand: UP }
+    - component: oh-button
+      config: { text: Stop, action: command, actionItem: LivingRoomShutter, actionCommand: STOP }
+    - component: oh-button
+      config: { text: Down, action: command, actionItem: LivingRoomShutter, actionCommand: DOWN }
+    - component: oh-button
+      config: { text: Move, action: command, actionItem: LivingRoomShutter, actionCommand: MOVE }
+```
 
 ### Options
 
