@@ -14,7 +14,8 @@ Highlights:
 - write modes `never`, `always`, `on-change` (skips writes of values the register already holds) and `only`, with limits, step, options, read-back and a separate command register
 - fast `OFFLINE` detection after 3 failed reads and a failed check, not delayed by rarely polled blocks
 
-The `poller` and `data` Things of the Modbus Binding remain the better choice for single registers that need transformations or a custom read/write layout.
+Use `readTransform` for binary records.
+The `poller` and `data` Things also support custom read/write layouts.
 This binding is meant for devices with many registers, where one `poller` and one `data` Thing per value would be hard to maintain.
 
 See [Compare a legacy poller with a Generic Thing](docs/legacy-poller.md) for a read-only example with byte and word ordering.
@@ -83,8 +84,8 @@ With `expect`, a template checks after the start that it fits the connected devi
 | `maxTries`                | integer | 3       | Tries per request.                                                                                           |
 | `writeMaxTries`           | integer |         | Tries per write. If empty, `maxTries` is used.                                                               |
 | `writeMultiple`           | boolean | false   | Write single coils and registers with function 15 and 16 instead of 5 and 6.                                 |
-| `errorPolicy`             | text    | undef   | Value of a channel that cannot be read: `undef` or `keepLast`. With `undef`, all channels become UNDEF when the Thing goes OFFLINE. |
-| `updateUnchangedInterval` | decimal | 600     | Seconds after which an unchanged value is posted again. `0`: after every poll.                               |
+| `errorPolicy`             | text    | undef   | Default for failed reads. `undef` posts UNDEF when a block fails or the device goes offline. `keepLast` leaves the value alone. |
+| `updateUnchangedInterval` | decimal | 1       | Minimum seconds between unchanged updates. `0` posts every successful poll.                               |
 
 The Thing and individual channels accept `scanInterval` in seconds with millisecond steps.
 For example, set the Thing to `5` and a fast power channel to `0.125` to poll that channel every 125 ms.
@@ -103,7 +104,7 @@ The channel type defines the item type:
 | `contact`               | Contact       | Non-zero value or set bit is `OPEN`.                                     |
 | `dimmer`                | Dimmer        | Value from 0 to 100 after scaling; `ON` is written as 100, `OFF` as 0.   |
 | `rollershutter`         | Rollershutter | Value from 0 to 100 after scaling; `UP` is written as 0, `DOWN` as 100.  |
-| `string`                | String        | Text from `count` registers (ASCII).                                     |
+| `string`                | String        | ASCII or hexadecimal register data.                                     |
 | `timestamp`             | DateTime      | When another channel was read or written, see [Timestamps](#timestamps). |
 
 In a file, a channel can also be declared with one of these item types instead of the channel type, see the [YAML example](#yaml-file).
@@ -113,15 +114,16 @@ All channel types except `timestamp` share these parameters:
 | Parameter           | Type    | Default | Description                                                                                                                      |
 |---------------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------|
 | `inputType`         | text    | holding | Register table: `holding`, `input`, `coil`, `discrete_input`.                                                                    |
-| `address`           | integer |         | Register address (required), interpreted according to `addressing`.                                                              |
-| `dataType`          | text    | int16   | `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float16`, `float32`, `float64`, `string`.             |
+| `address`           | text    |         | Register address or a comma-separated list for `hex`, interpreted according to `addressing`. |
+| `readTransform`     | text    |         | Transformation chain for a read-only `hex` record. Separate steps with `∩`.                                                              |
+| `dataType`          | text    | int16   | `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float16`, `float32`, `float64`, `string`, `hex`.             |
 | `swap`              | text    |         | Overrides the Thing's `swap`.                                                                                                    |
 | `scale`             | decimal | 1       | Factor applied to the raw value.                                                                                                 |
 | `offset`            | decimal | 0       | Added after scaling.                                                                                                             |
 | `precision`         | integer |         | Number of decimals.                                                                                                              |
 | `nanValue`          | text    |         | Raw values that mean "no value", separated by commas, e.g. `0x8000` or `0x8000,0x9000`; the channel becomes `UNDEF`. With `bit`, the value of these bits, or of the whole register if it does not fit into them.|
 | `unit`              | text    |         | Unit of the value, e.g. `W`, `kWh`, `°C`, `%`.                                                                                   |
-| `count`             | integer |         | Number of registers for `string`, at most 125.                                                                                   |
+| `count`             | integer |         | Number of registers for `string` or `hex`, at most 125.                                                                                   |
 | `bit`               | integer |         | Lowest bit that the channel uses, `0` is the least significant bit. If empty, the channel uses the whole value.                  |
 | `registerFactor`    | integer |         | For `uint32` and `uint64`: weight of each register relative to the next one, see [Counters Split into Parts](#counters-split-into-parts). If empty, 65536. |
 | `bitLength`         | integer | 1       | Number of bits starting at `bit`, an unsigned number.                                                                            |
@@ -129,6 +131,8 @@ All channel types except `timestamp` share these parameters:
 | `commandOff`        | decimal |         | Raw value written for `OFF`. If empty, `0`.                                                                                      |
 | `stateOn`           | decimal |         | Raw value read as `ON` or `OPEN`. If empty, `commandOn` if one of the two values above is set and neither `commandAddress` nor `commandBit` is set, otherwise every value except `0`. |
 | `scanInterval`      | decimal |         | Poll interval in seconds; overrides the Thing's value. `0`: read once at the start and on a `REFRESH` command.                   |
+| `errorPolicy`       | text    | Thing   | Override the Thing's read error policy with `undef` or `keepLast`. |
+| `updateUnchangedInterval` | decimal | Thing   | Seconds before repeating an unchanged value. Set to `0` to post every successful poll. |
 | `write`             | text    | never   | `never`, `always`, `on-change`, `only` (see [Writing](#writing)).                                                                |
 | `commandAddress`    | integer |         | Address for commands. Required when changing tables. See [Different Registers for State and Command](#different-registers-for-state-and-command). |
 | `commandType`       | text    | auto    | Write table. Use `holding` or `coil` to override the table inferred from `inputType`. |
@@ -141,7 +145,49 @@ All channel types except `timestamp` share these parameters:
 | `step`              | decimal |         | Commands are rounded to a multiple of `step`, counted from `min` or 0, in the same units. If empty, no rounding. |
 | `options`           | text    |         | Values with a meaning, e.g. `1=Standby,3=Comfort`, after `scale` and `offset`, see [Options](#options). |
 | `verify`            | boolean | false   | Read the register again after a write.                                                                                           |
+| `verifyDelay`       | decimal | 0.5     | Seconds to wait after a successful write before reading back the state when verify is enabled. |
 | `block`             | text    |         | Name of a read block. Channels with the same name are read together, `none` reads the channel alone. Channels with another `scanInterval` get a request of their own under the same name. |
+
+### Expiring a Slow-Changing Reading
+
+Each register channel inherits both settings independently.
+The Thing defaults to `errorPolicy: undef` and `updateUnchangedInterval: 1` (one second).
+An unchanged value is posted on the first successful poll at least one second after the last update.
+Changed values are posted immediately.
+This setting does not change the polling frequency.
+To keep the previous ten-minute interval, set `updateUnchangedInterval: 600` on the Thing.
+Channels in the same read block can use different settings.
+
+For example, a tank level may stay constant all day.
+On an existing TCP bridge named `plant`, poll every five seconds and allow a minute without updates before the level becomes UNDEF.
+The pump speed uses the Thing defaults.
+
+```yaml
+version: 1
+things:
+  modbus:generic:plant:tank:
+    bridge: modbus:tcp:plant
+    config: { scanInterval: 5 }
+    channels:
+      level:
+        itemType: Number
+        config: { address: 100, errorPolicy: keepLast, updateUnchangedInterval: 0 }
+      speed:
+        itemType: Number
+        config: { address: 101 }
+items:
+  TankLevel:
+    type: Number
+    channel: modbus:generic:plant:tank:level
+    metadata:
+      expire: { value: "1m" }
+```
+
+Every successful poll updates `TankLevel`, even when the value is unchanged.
+Setting the interval to `0` keeps this true even if you later poll faster than once a second.
+With `keepLast`, a failed read leaves the Item alone even if the Thing goes OFFLINE.
+Choose an expiry longer than the expected time between updates, including retries.
+Expire runs on the Item, so updates from other sources and, by default, commands can also restart the timer.
 
 ### Keeping Reads Away from a Command Register
 
@@ -191,6 +237,23 @@ Named blocks ignore `maxGap`, `maxBlockRegisters` and adaptive splitting, even w
 Keep every other group on one side of the gap too.
 Check the Thing's `blocks` property after changing links.
 Adaptive splitting learns from failed requests, so it cannot prevent the first read of a forbidden range.
+
+### Binary records as hexadecimal strings
+
+A meter may pack a status byte and a serial number into a single binary record.
+For a decoder such as BIN2JSON, link the following channel to a String Item.
+
+```yaml
+record:
+  itemType: String
+  config: { inputType: input, address: 300, dataType: hex, count: 2, swap: none }
+```
+
+With registers `0x0001` and `0xABCD` the Item receives `0001ABCD`.
+Each register contributes four uppercase hexadecimal characters, including leading zeroes.
+Set `swap: none` for wire order if the Thing normally swaps bytes or words.
+The usual `swap` and `nanValue` settings apply before formatting.
+This read-only format requires 1 to 125 input or holding registers.
 
 ### Parts of a Register
 
@@ -254,6 +317,53 @@ When a Thing is reinitialized, pending commands are discarded and late responses
 A command already sent to the device can still take effect.
 Relinking an Item keeps in-flight commands for unchanged channels.
 
+#### Dimmer with a range of 0 to 255
+
+A lamp stores its brightness in holding register 4700, from 0 (off) to 255 (full brightness).
+Add this channel under `channels` on the Generic Thing and link it to a Dimmer Item.
+
+```yaml
+brightness:
+  itemType: Dimmer
+  config:
+    address: 4700
+    dataType: uint16
+    scale: 0.39215686  # 100 / 255 converts 0–255 to 0–100%
+    precision: 0
+    write: always
+```
+
+On read, `scale` converts the register value to a percentage (100 divided by 255) and `precision: 0` rounds it to a whole percent.
+For example, 128 reads as 50%.
+On write, the binding divides the percentage by the same scale and rounds to the nearest integer.
+A command of 50% writes 128, `ON` writes 255 and `OFF` writes 0.
+
+### Delayed readback
+
+Use delayed readback when a controller [takes several seconds to update a setpoint](https://community.openhab.org/t/165073) and the channel has no periodic poll.
+This example under `channels` assumes the controller needs up to eight seconds to apply a power limit.
+Replace address 100 with the register for your device.
+
+```yaml
+power-limit:
+  itemType: Number
+  config: { address: 100, scanInterval: 0, write: always, verify: true, verifyDelay: 8 }
+```
+
+The binding reads the linked channel at startup.
+After a successful write response, it waits eight seconds and requests one fresh reading.
+For example, if the previous limit was 50 and the controller applies 80 after six seconds, the default half-second read would still return 50.
+With periodic polling disabled, that old reading could remain visible until a REFRESH or another write.
+The eight-second read returns 80 in this example.
+If the controller still reports 50, the binding publishes 50 without comparing values or retrying.
+
+The delay leaves the write queue free.
+If periodic polling is enabled, earlier polls can still publish the previous value.
+When frequent polls already give timely feedback, leave `verify` disabled to avoid an extra request.
+The default is 0.5 seconds.
+Use 0 for immediate readback or a fractional number of seconds in millisecond steps.
+No verification read is made for a skipped or failed write, a write-only channel or a raw action.
+
 ### Raw Writes from Scripts
 
 For devices that need a specific Modbus function or several values in one request, use the actions of the Generic Thing.
@@ -280,36 +390,163 @@ A successful raw write does not trigger a read or post channel states or timesta
 Linked readable channels update on their next scheduled poll or when their Items receive a `REFRESH` command.
 With `scanInterval: 0`, use `REFRESH` after the device has applied the change.
 
-#### Set a lighting schedule with one request
+#### Wait for the response before sending another write
 
-Suppose a lighting controller accepts the start and end of its daily lighting period only as a pair.
-Holding registers 100 and 101 store minutes since midnight.
+Each action returns a Java `CompletableFuture<AsyncModbusWriteResult>`.
+If you previously checked a boolean return value, update the rule before upgrading.
+Even a failed future is truthy in JavaScript.
+Invalid addresses, lengths and register values still throw `IllegalArgumentException` immediately.
+
+On success, `result.getRequest().getReference()` gives the address and `result.getResponse().getFunctionCode()` gives the response function.
+The response confirms the protocol operation.
+Read the device separately if the next step requires a physical state change.
+
+An unavailable Thing or a discarded request completes the future exceptionally with `IllegalStateException`.
+A transport failure preserves the original cause after the configured attempts.
+For a Modbus exception response, use `getExceptionCode()` on the cause.
+A timeout or disconnect can leave the outcome unknown.
+Cancelling or timing out the returned future does not withdraw the write.
+
+#### Set a lighting schedule and enable it
+
+Suppose a lighting controller stores the start and end of its daily lighting period in holding registers 100 and 101 as minutes since midnight.
 For 07:30 to 19:00, send 450 and 1140 in one FC16 request.
-Use the UID of the Generic Thing in your JavaScript Scripting rule and check the addresses against your device manual.
+Enable the schedule on coil 8 only after the controller acknowledges the pair.
+Use your Generic Thing UID and check the addresses against your device manual.
+
+In openHAB 5.3 JS Scripting, awaiting a Java future directly continues before the response arrives.
+Use a script timer to check completion without blocking a rule thread or calling JavaScript from a Java completion thread.
+This helper checks local memory every 25 ms and sends no extra Modbus requests.
 
 ```javascript
-const lights = actions.get('modbus', 'modbus:generic:plant:lights');
-const schedule = Java.to([7 * 60 + 30, 19 * 60], 'int[]');
-if (!lights || !lights.writeHoldingRegisters(100, schedule)) {
-  console.warn('Could not queue the lighting schedule');
+function toPromise(future) {
+  const TimeUnit = Java.type('java.util.concurrent.TimeUnit');
+  future.orTimeout(10, TimeUnit.SECONDS);
+  return new Promise((resolve, reject) => {
+    function check() {
+      if (!future.isDone()) {
+        setTimeout(check, 25);
+        return;
+      }
+      try {
+        resolve(future.getNow(null));
+      } catch (error) {
+        reject(error.getCause?.() ?? error);
+      }
+    }
+    check();
+  });
 }
+
+async function enableSchedule() {
+  const lights = actions.get('modbus', 'modbus:generic:plant:lights');
+  if (!lights) throw new Error('Lighting controller unavailable');
+  const schedule = Java.to([7 * 60 + 30, 19 * 60], 'int[]');
+  await toPromise(lights.writeHoldingRegisters(100, schedule));
+  await toPromise(lights.writeCoil(8, true));
+}
+
+enableSchedule().catch(error => {
+  const code = error.getExceptionCode?.();
+  console.warn(code === undefined ? String(error) : 'Modbus exception ' + code);
+});
 ```
+
+The example allows ten seconds per write including queueing and retries.
+Adjust this for your device.
+The rule returns while the sequence is pending.
+Other commands and later invocations can interleave with these two writes.
 
 #### Select the required function code
 
-Suppose the controller also has an indicator on coil 8 and stores brightness from 0 to 100 in holding register 110.
+Suppose the controller also has an indicator on coil 9 and stores brightness from 0 to 100 in holding register 110.
 With the same `lights` object, choose the call specified by the device manual for each operation.
 Each row is an independent example.
 
 | Operation | Single write | Multiple write with one value |
 |---|---|---|
-| Turn on the indicator | `lights.writeCoil(8, true)` (FC05) | `lights.writeCoils(8, Java.to([true], 'boolean[]'))` (FC15) |
+| Turn on the indicator | `lights.writeCoil(9, true)` (FC05) | `lights.writeCoils(9, Java.to([true], 'boolean[]'))` (FC15) |
 | Set brightness to 60% | `lights.writeHoldingRegister(110, 60)` (FC06) | `lights.writeHoldingRegisters(110, Java.to([60], 'int[]'))` (FC16) |
 
-A return value of `true` means the request was queued for asynchronous execution.
-Check the device separately to confirm the result.
-The action returns `false` if the Thing is unavailable or immediate submission fails.
-Invalid addresses, lengths and register values throw `IllegalArgumentException`.
+#### Route roller shutter commands to two registers
+
+The [legacy Modbus roller shutter example](https://www.openhab.org/addons/bindings/modbus/#rollershutter-example) reads the position (0–100%) from holding register 0.
+The controller takes direction commands on register 1 and motion commands on register 2.
+Since a channel has only one `commandAddress`, keep the position channel read-only and let a JavaScript Scripting rule choose the destination.
+
+In `conf/yaml/rollershutter.yaml`, poll only the position once per second.
+Replace the example host, port and unit ID with those of your controller.
+
+```yaml
+version: 1
+things:
+  modbus:tcp:shutters:
+    isBridge: true
+    config: { host: "127.0.0.1", port: 502, id: 1 }
+  modbus:generic:shutters:livingroom:
+    bridge: modbus:tcp:shutters
+    config: { scanInterval: 1 }
+    channels:
+      position:
+        itemType: Rollershutter
+        config: { address: 0, inputType: holding, dataType: int16, write: never }
+```
+
+In `conf/items/rollershutter.items`, disable automatic updates so the Item shows the position reported by the controller.
+
+```java
+Rollershutter LivingRoomShutter "Living room shutter [%d %%]" { channel="modbus:generic:shutters:livingroom:position", autoupdate="false" }
+```
+
+Save the `toPromise` helper above and this rule in `conf/automation/js/rollershutter.js`.
+Each recognized command queues one FC06 write.
+The action takes unsigned words, so `DOWN` sends `0xffff` (65535) for the signed 16-bit value −1.
+Percentage commands and other unrecognized commands cause no write.
+
+```javascript
+const commands = new Map([
+  ['UP',   [1, 1]],
+  ['DOWN', [1, 0xffff]],
+  ['MOVE', [2, 1]],
+  ['STOP', [2, 0]]
+]);
+
+rules.JSRule({
+  name: 'Control the living room shutter',
+  triggers: [triggers.ItemCommandTrigger('LivingRoomShutter')],
+  execute: event => {
+    const command = String(event.receivedCommand);
+    const target = commands.get(command);
+    if (!target) return;
+
+    const [address, value] = target;
+    const shutter = actions.get('modbus', 'modbus:generic:shutters:livingroom');
+    if (!shutter) {
+      console.warn('Shutter actions unavailable');
+      return;
+    }
+    toPromise(shutter.writeHoldingRegister(address, value))
+      .catch(error => console.warn('Shutter command ' + command + ' failed: ' + error));
+  }
+});
+```
+
+In Main UI, add a row of [buttons](https://www.openhab.org/docs/ui/components/oh-button.html) to a layout page.
+Paste this YAML into the row's component editor to send all four commands to the same Item.
+
+```yaml
+component: f7-row
+slots:
+  default:
+    - component: oh-button
+      config: { text: Up, action: command, actionItem: LivingRoomShutter, actionCommand: UP }
+    - component: oh-button
+      config: { text: Stop, action: command, actionItem: LivingRoomShutter, actionCommand: STOP }
+    - component: oh-button
+      config: { text: Down, action: command, actionItem: LivingRoomShutter, actionCommand: DOWN }
+    - component: oh-button
+      config: { text: Move, action: command, actionItem: LivingRoomShutter, actionCommand: MOVE }
+```
 
 ### Options
 
@@ -399,7 +636,86 @@ If the destination read fails, nothing is written.
 ### Transformations
 
 Scaling, units and values for `ON` and `OFF` are parameters of the channel.
-For anything else, use a [transformation profile](https://www.openhab.org/docs/configuration/transformations.html) on the link between the channel and the item.
+A [transformation profile](https://www.openhab.org/docs/configuration/transformations.html) can process the value on an individual Item link.
+For a calculation shared by all links, use `readTransform` on a read-only `hex` channel.
+The chain receives uppercase hex. Only a String channel can omit the chain and publish the hex directly.
+
+| Item type | Result to return |
+|---|---|
+| String | Text |
+| Number | A bare number. The binding applies scaling and attaches the configured unit. |
+| Switch | `ON` or `OFF` |
+| Contact | `OPEN` or `CLOSED` |
+| Dimmer, Rollershutter | A bare number that gives 0 to 100 after scaling. Omit the percent sign. |
+
+Return `UNDEF` when the record is unusable.
+A missing result, an invalid state or an out-of-range percentage also produces `UNDEF`.
+
+#### Tank getting full
+
+A tank controller reports the current volume in holding register 300 and the capacity in 301.
+Both are signed 16-bit integers in litres.
+Turn on a warning at 90% capacity using both values from the same read.
+This example assumes an existing TCP bridge named `plant` and the Binary to JSON and JavaScript Scripting add-ons.
+
+```yaml
+version: 1
+things:
+  modbus:generic:plant:tank:
+    bridge: modbus:tcp:plant
+    channels:
+      nearlyFull:
+        itemType: Switch
+        config:
+          address: 300
+          dataType: hex
+          count: 2
+          swap: none
+          readTransform: >-
+            BIN2JSON:short volume; short capacity;  ∩  JS:|((v) =>
+            v.capacity <= 0 || v.volume < 0 || v.volume > v.capacity ? 'UNDEF' :
+            v.volume >= 0.9 * v.capacity ? 'ON' : 'OFF')(JSON.parse(input))
+items:
+  TankNearlyFull:
+    type: Switch
+    channel: modbus:generic:plant:tank:nearlyFull
+```
+
+For a 1,000 litre tank, the Switch reads `OFF` at 899 litres and `ON` at 900 litres.
+A missing or invalid capacity must not clear the warning as if the tank were empty.
+The script returns `UNDEF` for a nonpositive capacity or a volume outside the tank's range.
+
+#### SunSpec phase A power
+
+A SunSpec integer meter stores phase A watts at model offset 19 and the shared power exponent at offset 22.
+See the [openHAB SunSpec meter parser](https://github.com/openhab/openhab-addons/blob/5.3.0/bundles/org.openhab.binding.modbus.sunspec/src/main/java/org/openhab/binding/modbus/sunspec/internal/parser/MeterModelParser.java).
+This example assumes the model ID is at protocol address 40069 and `addressing: 0`.
+Adjust both addresses to your meter and install Binary to JSON and JavaScript Scripting.
+Add this channel under `channels`.
+
+```yaml
+phase-a-power:
+  itemType: Number
+  itemDimension: Power
+  config:
+    address: "40088,40091"
+    dataType: hex
+    swap: none
+    nanValue: "0x8000"
+    readTransform: >-
+      BIN2JSON:short watts; short sf;  ∩  JS:|((v) => v.watts * 10 ** v.sf)(JSON.parse(input))
+    unit: W
+```
+
+The poller reads 40088 through 40091 together, so all four registers must be readable.
+Only the two listed words enter the chain, in the order given.
+The list replaces `count` and must fit within 125 consecutive registers.
+Swaps apply to the selected record as a whole.
+If either selected word is `0x8000`, the channel reports `UNDEF` before running the transformation.
+
+For example, `4650FFFF` decodes to 18000 and −1.
+The script calculates 18000 × 10⁻¹ and the channel publishes 1800 W.
+A linked `Number:Power` Item with `unit="kW"` receives 1.8 kW.
 
 ### Timestamps
 

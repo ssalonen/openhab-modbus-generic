@@ -29,7 +29,9 @@ import org.eclipse.jdt.annotation.Nullable;
 public class RegisterConfig {
     /** holding, input, coil or discrete_input. */
     public String inputType = "holding";
-    public @Nullable Integer address;
+    public @Nullable String address;
+    /** Channel transformation chain for a read-only hex record. */
+    public @Nullable String readTransform;
     /** Address that commands are written to, if it differs from the one that is read; null means {@link #address}. */
     public @Nullable Integer commandAddress;
     /** auto, holding or coil. */
@@ -47,7 +49,7 @@ public class RegisterConfig {
     /** Raw values that the device sends for "no value", separated by commas, reported as UNDEF. */
     public @Nullable String nanValue;
     public @Nullable String unit;
-    /** Register count of a string. */
+    /** Register count of an ASCII or hexadecimal string. */
     public @Nullable Integer count;
     /** Lowest bit of the value that the channel uses, 0 = least significant; null means the whole value. */
     public @Nullable Integer bit;
@@ -69,6 +71,8 @@ public class RegisterConfig {
     public @Nullable BigDecimal stateOn;
     /** Poll interval in seconds, 0 polls only on a refresh command; null means the Thing default. */
     public @Nullable BigDecimal scanInterval;
+    public @Nullable String errorPolicy;
+    public @Nullable BigDecimal updateUnchangedInterval;
     /** never, always, on-change or only. */
     public String write = "never";
     /**
@@ -97,6 +101,8 @@ public class RegisterConfig {
     public @Nullable String options;
     /** Read the value back after a successful write. */
     public boolean verify = false;
+    /** Seconds to wait after a successful write before reading back the state when verify is enabled. */
+    public BigDecimal verifyDelay = new BigDecimal("0.5");
     /** A name forces channels into one request, {@code none} forces a request of its own. */
     public @Nullable String block;
 

@@ -21,10 +21,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -72,6 +75,7 @@ import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.ThingHandlerCallback;
 import org.openhab.core.thing.binding.builder.ChannelBuilder;
 import org.openhab.core.thing.binding.builder.ThingBuilder;
+import org.openhab.core.thing.binding.generic.ChannelTransformation;
 import org.openhab.core.thing.type.ChannelTypeUID;
 import org.openhab.core.types.RefreshType;
 import org.openhab.core.types.State;
@@ -304,6 +308,34 @@ class GenericDeviceHandlerTest {
         ThingStatusInfo status = h.getThing().getStatusInfo();
         assertEquals(ThingStatus.ONLINE, status.getStatus());
         assertTrue(String.valueOf(status.getDescription()).contains("bad: address missing"));
+    }
+
+    @Test
+    void rejectsReadsPastTheLastRegister() {
+        RecordingHandler h = start(Map.of(), channel("last", "number", Map.of("address", 65535)),
+                channel("wide", "number", Map.of("address", 65535, "dataType", "int32")),
+                channel("text", "string", Map.of("address", 65534, "dataType", "string", "count", 3)));
+
+        assertEquals(1, h.polls.size());
+        Poll poll = h.polls.getFirst();
+        assertEquals(65535, poll.request().getReference());
+        assertEquals(1, poll.request().getDataLength());
+        poll.callback().handle(registers(poll.request(), 42));
+        assertEquals(ThingStatus.ONLINE, h.getThing().getStatus());
+        String description = String.valueOf(h.getThing().getStatusInfo().getDescription());
+        assertTrue(description.contains("wide: read extends beyond address 65535"), description);
+        assertTrue(description.contains("text: read extends beyond address 65535"), description);
+    }
+
+    @Test
+    void allowsOneBasedReadEndingAtTheLastRegister() {
+        RecordingHandler h = start(Map.of("addressing", 1),
+                channel("wide", "number", Map.of("address", 65535, "dataType", "int32")));
+
+        assertEquals(1, h.polls.size());
+        Poll poll = h.polls.getFirst();
+        assertEquals(65534, poll.request().getReference());
+        assertEquals(2, poll.request().getDataLength());
     }
 
     @Test
@@ -720,6 +752,139 @@ class GenericDeviceHandlerTest {
     }
 
     @Test
+    void hexUsesOnlyItsRegistersAndPreservesLeadingZeroes() {
+        RecordingHandler h = start(Map.of("swap", "word"), channel("other", "number", Map.of("address", 9)),
+                channel("record", "string", Map.of("address", 10, "dataType", "hex", "count", 2, "swap", "none")),
+                channel("swapped", "string", Map.of("address", 10, "dataType", "hex", "count", 2)));
+        Poll poll = h.polls.getFirst();
+        assertEquals(3, poll.request().getDataLength());
+        poll.callback().handle(registers(poll.request(), 99, 1, 0xABCD));
+        verify(callback).stateUpdated(eq(new ChannelUID(THING_UID, "record")), eq(new StringType("0001ABCD")));
+        verify(callback).stateUpdated(eq(new ChannelUID(THING_UID, "swapped")), eq(new StringType("ABCD0001")));
+        poll.callback().handle(registers(poll.request(), 99, 1));
+        verify(callback).stateUpdated(eq(new ChannelUID(THING_UID, "record")), eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    void sunSpecPowerUsesTheSelectedWordsOfOneRead() {
+        String expression = "BIN2JSON:short watts; short sf;  ∩  JS:|((v) => v.watts * 10 ** v.sf)(JSON.parse(input))";
+        try (var chains = mockConstruction(ChannelTransformation.class, (chain, context) -> {
+            assertEquals(List.of(expression), context.arguments());
+            when(chain.apply("4650FFFF")).thenReturn(Optional.of("1800"));
+            when(chain.apply("00010000")).thenReturn(Optional.of("invalid"));
+        })) {
+            RecordingHandler h = start(Map.of(),
+                    untyped("power", "Number:Power", Map.of("address", "40088,40091", "dataType", "hex",
+                            "readTransform", expression, "nanValue", "0x8000", "unit", "W")),
+                    channel("other", "number", Map.of("address", 40089)));
+            assertEquals("Number:Power", acceptedItemType(h, "power"));
+            assertEquals(1, h.polls.size());
+            Poll poll = h.polls.getFirst();
+            assertEquals(40088, poll.request().getReference());
+            assertEquals(4, poll.request().getDataLength());
+            ChannelUID uid = new ChannelUID(THING_UID, "power");
+            poll.callback().handle(registers(poll.request(), 18000, 0x8000, 0, 0xFFFF));
+            verify(callback).stateUpdated(eq(uid), eq(QuantityType.valueOf("1800 W")));
+            poll.callback().handle(registers(poll.request(), 18000, 1, 2, 0x8000));
+            verify(callback).stateUpdated(eq(uid), eq(UnDefType.UNDEF));
+            poll.callback().handle(registers(poll.request(), 0x8000, 1, 2, 0));
+            poll.callback().handle(registers(poll.request(), 18000, 1, 2));
+            poll.callback().handle(registers(poll.request(), 1, 2, 3, 0));
+            poll.callback().handle(registers(poll.request(), 2, 2, 3, 0));
+            assertEquals(1, chains.constructed().size());
+            ChannelTransformation chain = chains.constructed().getFirst();
+            verify(chain).apply("4650FFFF");
+            verify(chain).apply("00010000");
+            verify(chain).apply("00020000");
+            verifyNoMoreInteractions(chain);
+        }
+    }
+
+    @Test
+    void hexTransformReturnsTypedStatesAndRejectsInvalidOutput() {
+        try (var chains = mockConstruction(ChannelTransformation.class, (chain, context) -> {
+            when(chain.apply("0001")).thenReturn(Optional.of(" ON "));
+            when(chain.apply("0002")).thenReturn(Optional.of("CLOSED"));
+            when(chain.apply("0003")).thenReturn(Optional.of("12.5"));
+            when(chain.apply("0004")).thenReturn(Optional.of("100"));
+            when(chain.apply("0005")).thenReturn(Optional.of("-1"));
+            when(chain.apply("0006")).thenReturn(Optional.of("101"));
+        })) {
+            RecordingHandler h = start(Map.of(), transformedHex("alarm", "switch", 1),
+                    transformedHex("door", "contact", 2), transformedHex("light", "dimmer", 3),
+                    transformedHex("blind", "rollershutter", 4));
+            assertEquals(4, chains.constructed().size());
+            Poll poll = h.polls.getFirst();
+            poll.callback().handle(registers(poll.request(), 1, 2, 3, 4));
+            verify(callback).stateUpdated(new ChannelUID(THING_UID, "alarm"), OnOffType.ON);
+            verify(callback).stateUpdated(new ChannelUID(THING_UID, "door"), OpenClosedType.CLOSED);
+            verify(callback).stateUpdated(new ChannelUID(THING_UID, "light"), new PercentType(new BigDecimal("12.5")));
+            verify(callback).stateUpdated(new ChannelUID(THING_UID, "blind"), new PercentType(100));
+
+            // Swapped binary states and percentages outside 0..100 are invalid.
+            poll.callback().handle(registers(poll.request(), 2, 1, 5, 6));
+            for (String id : List.of("alarm", "door", "light", "blind")) {
+                verify(callback).stateUpdated(new ChannelUID(THING_UID, id), UnDefType.UNDEF);
+            }
+        }
+    }
+
+    private static Channel transformedHex(String id, String type, int address) {
+        return channel(id, type,
+                Map.of("address", address, "dataType", "hex", "count", 1, "readTransform", "JS:|input"));
+    }
+
+    @Test
+    void typedHexNeedsATransformationAndRemainsReadOnly() {
+        RecordingHandler h = start(Map.of(),
+                channel("alarm", "switch", Map.of("address", 1, "dataType", "hex", "count", 1)),
+                channel("door", "contact", Map.of("address", 2, "dataType", "hex", "count", 1)),
+                channel("light", "dimmer", Map.of("address", 3, "dataType", "hex", "count", 1)),
+                channel("blind", "rollershutter", Map.of("address", 4, "dataType", "hex", "count", 1)),
+                channel("writer", "switch", Map.of("address", 5, "dataType", "hex", "count", 1, "readTransform",
+                        "JS:|input", "write", "always")));
+        assertEquals(ThingStatusDetail.CONFIGURATION_ERROR, h.getThing().getStatusInfo().getStatusDetail());
+        assertTrue(h.polls.isEmpty());
+    }
+
+    @Test
+    void hexSelectionKeepsDeclaredOrderAndUsesOneBasedAddresses() {
+        RecordingHandler h = start(Map.of("addressing", 1),
+                channel("record", "string", Map.of("address", "13, 11", "dataType", "hex")));
+        Poll poll = h.polls.getFirst();
+        assertEquals(10, poll.request().getReference());
+        assertEquals(3, poll.request().getDataLength());
+        poll.callback().handle(registers(poll.request(), 1, 42, 0xABCD));
+        verify(callback).stateUpdated(eq(new ChannelUID(THING_UID, "record")), eq(new StringType("ABCD0001")));
+    }
+
+    @Test
+    void invalidSelectionsAreNeverPolled() {
+        RecordingHandler h = start(Map.of(), channel("gap", "string", Map.of("address", "0,125", "dataType", "hex")),
+                channel("empty", "string", Map.of("address", "0,", "dataType", "hex")),
+                channel("count", "string", Map.of("address", "0,1", "dataType", "hex", "count", 2)),
+                channel("scalar", "number", Map.of("address", "0,1")),
+                channel("outside", "string", Map.of("address", "0,65536", "dataType", "hex")),
+                channel("transform", "number", Map.of("address", 0, "readTransform", "JS:|input")));
+        assertEquals(ThingStatusDetail.CONFIGURATION_ERROR, h.getThing().getStatusInfo().getStatusDetail());
+        assertTrue(h.polls.isEmpty());
+    }
+
+    @Test
+    void hexRejectsInvalidSpansTablesAndWriters() {
+        RecordingHandler h = start(Map.of(), channel("missing", "string", Map.of("address", 0, "dataType", "hex")),
+                channel("tooLong", "string", Map.of("address", 0, "dataType", "hex", "count", 126)),
+                channel("end", "string", Map.of("address", 65535, "dataType", "hex", "count", 2)),
+                channel("coil", "string", Map.of("address", 0, "inputType", "coil", "dataType", "hex", "count", 1)),
+                channel("wrong", "number", Map.of("address", 0, "dataType", "hex", "count", 1)),
+                channel("writer", "string", Map.of("address", 0, "write", "only", "dataType", "hex", "count", 1)));
+        assertEquals(ThingStatusDetail.CONFIGURATION_ERROR, h.getThing().getStatusInfo().getStatusDetail());
+        assertTrue(h.polls.isEmpty());
+        command(h, "writer", "1");
+        assertTrue(h.writes.isEmpty());
+    }
+
+    @Test
     void shortResponseDoesNotInventMissingRegisters() {
         RecordingHandler h = start(Map.of(), channel("single", "number", Map.of("address", 10)),
                 channel("pair", "number", Map.of("address", 11, "dataType", "uint32")));
@@ -1120,7 +1285,84 @@ class GenericDeviceHandlerTest {
         poll = h.polls.getFirst();
         poll.callback().handle(registers(poll.request(), 1));
         poll.callback().handle(registers(poll.request(), 1));
-        verify(callback, times(1)).stateUpdated(eq(new ChannelUID(THING_UID, "b")), eq(new DecimalType(1)));
+        verifyPosted("b", 1, 1);
+        h.lastStateTime.put("b", System.currentTimeMillis() - 1000);
+        poll.callback().handle(registers(poll.request(), 1));
+        verifyPosted("b", 1, 2);
+    }
+
+    @Test
+    void channelsInOneBlockOverrideTheRepeatIntervalIndependently() {
+        RecordingHandler h = start(Map.of("updateUnchangedInterval", 0),
+                channel("every", "number", Map.of("address", 1)),
+                channel("limited", "number", Map.of("address", 2, "updateUnchangedInterval", new BigDecimal("30.5"))));
+        Poll poll = h.polls.getFirst();
+        poll.callback().handle(registers(poll.request(), 1, 2));
+        poll.callback().handle(registers(poll.request(), 1, 2));
+        verifyPosted("every", 1, 2);
+        verifyPosted("limited", 2, 1);
+
+        h.lastStateTime.put("limited", System.currentTimeMillis() - 31000);
+        poll.callback().handle(registers(poll.request(), 1, 2));
+        verifyPosted("limited", 2, 2);
+        poll.callback().handle(registers(poll.request(), 1, 3));
+        verifyPosted("limited", 3, 1);
+    }
+
+    @Test
+    void failedBlockAppliesEachPolicyWhileOtherBlocksAnswer() {
+        RecordingHandler h = start(Map.of("adaptive", false, "errorPolicy", "keepLast"),
+                channel("held", "number", Map.of("address", 1)),
+                channel("cleared", "number", Map.of("address", 2, "errorPolicy", "undef")),
+                channel("other", "number", Map.of("address", 100)));
+        Poll block = pollAt(h, 1);
+        Poll other = pollAt(h, 100);
+        block.callback().handle(registers(block.request(), 1, 2));
+        for (int i = 0; i < 3; i++) {
+            fail(block, new ModbusSlaveIOException());
+            other.callback().handle(registers(other.request(), 3));
+        }
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "held"), UnDefType.UNDEF);
+        verify(callback).stateUpdated(new ChannelUID(THING_UID, "cleared"), UnDefType.UNDEF);
+        block.callback().handle(registers(block.request(), 1, 2));
+        verifyPosted("held", 1, 1);
+        verifyPosted("cleared", 2, 2);
+    }
+
+    @Test
+    void bridgeOutageRespectsChannelOverrides() {
+        RecordingHandler h = start(Map.of(), channel("cleared", "number", Map.of("address", 1)),
+                channel("held", "number", Map.of("address", 2, "errorPolicy", "keepLast")));
+        Poll poll = h.polls.getFirst();
+        poll.callback().handle(registers(poll.request(), 1, 2));
+        ThingStatusInfo offline = mock(ThingStatusInfo.class);
+        when(offline.getStatus()).thenReturn(ThingStatus.OFFLINE);
+        h.bridgeStatusChanged(offline);
+        verify(callback).stateUpdated(new ChannelUID(THING_UID, "cleared"), UnDefType.UNDEF);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "held"), UnDefType.UNDEF);
+    }
+
+    @Test
+    void onDemandReadFailureRespectsChannelOverride() {
+        RecordingHandler h = start(Map.of("scanInterval", 0),
+                channel("held", "number", Map.of("address", 1, "errorPolicy", "keepLast")));
+        answerRead(h, 0, 5);
+        h.handleCommand(new ChannelUID(THING_UID, "held"), RefreshType.REFRESH);
+        fail(h.oneTimePolls.get(1), new ModbusSlaveIOException());
+        verifyPosted("held", 5, 1);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, "held"), UnDefType.UNDEF);
+    }
+
+    @Test
+    void invalidOverridesSkipOnlyTheAffectedChannels() {
+        RecordingHandler h = start(Map.of(), channel("good", "number", Map.of("address", 1)),
+                channel("badPolicy", "number", Map.of("address", 2, "errorPolicy", "ignore")),
+                channel("badInterval", "number", Map.of("address", 3, "updateUnchangedInterval", -1)));
+        assertEquals(1, h.polls.size());
+        assertEquals(1, pollAt(h, 1).request().getDataLength());
+        String description = String.valueOf(h.getThing().getStatusInfo().getDescription());
+        assertTrue(description.contains("errorPolicy"), description);
+        assertTrue(description.contains("updateUnchangedInterval"), description);
     }
 
     private void verifyPosted(String id, int value, int times) {
@@ -1175,21 +1417,21 @@ class GenericDeviceHandlerTest {
     }
 
     @Test
-    void rawActionsSelectFunctionByMethodAndUseProtocolAddresses() {
+    void rawActionsSelectFunctionByMethodAndUseProtocolAddresses() throws Exception {
         RecordingHandler h = start(
                 Map.of("slave", 7, "addressing", 1, "swap", "byte", "writeMultiple", true, "writeMaxTries", 2));
         GenericActions actions = actions(h);
 
-        assertTrue(actions.writeCoil(0, true));
-        assertTrue(actions.writeHoldingRegister(65535, 0xFE12));
-        assertTrue(actions.writeCoils(2, new boolean[] { false }));
-        assertTrue(actions.writeHoldingRegisters(3, new int[] { 0 }));
+        var results = List.of(actions.writeCoil(0, true), actions.writeHoldingRegister(65535, 0xFE12),
+                actions.writeCoils(2, new boolean[] { false }), actions.writeHoldingRegisters(3, new int[] { 0 }));
         for (int i = 0; i < 4; i++) {
             assertEquals(i + 1, h.writes.size());
             Write write = h.writes.get(i);
             assertEquals(7, write.request().getUnitID());
             assertEquals(2, write.request().getMaxTries());
+            assertFalse(results.get(i).isDone());
             write.succeed();
+            assertSame(write.request(), results.get(i).get(5, TimeUnit.SECONDS).getRequest());
         }
         assertEquals(List.of(0, 65535, 2, 3), h.writes.stream().map(Write::address).toList());
         assertEquals(
@@ -1211,8 +1453,8 @@ class GenericDeviceHandlerTest {
         command(h, "bit", "ON");
         int[] words = { 0xFFFF, 42 };
         boolean[] bits = { true, false };
-        assertTrue(actions.writeHoldingRegisters(10, words));
-        assertTrue(actions.writeCoils(4, bits));
+        var failed = actions.writeHoldingRegisters(10, words);
+        assertFalse(actions.writeCoils(4, bits).isDone());
         words[0] = 0;
         bits[0] = false;
         command(h, "bit", "OFF");
@@ -1225,6 +1467,7 @@ class GenericDeviceHandlerTest {
         assertEquals(0xFFFF, registers.register(0));
         assertEquals(42, registers.register(1));
         registers.failure().handle(new AsyncModbusFailure<>(registers.request(), new ModbusSlaveIOException()));
+        assertInstanceOf(ModbusSlaveIOException.class, failureOf(failed));
         Write coils = h.writes.get(2);
         BitArray written = ((ModbusWriteCoilRequestBlueprint) coils.request()).getCoils();
         assertTrue(written.getBit(0));
@@ -1232,6 +1475,59 @@ class GenericDeviceHandlerTest {
         assertEquals(1, h.oneTimePolls.size());
         coils.succeed();
         assertEquals(2, h.oneTimePolls.size());
+    }
+
+    private static Throwable failureOf(CompletableFuture<?> result) {
+        return Objects.requireNonNull(
+                assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS)).getCause());
+    }
+
+    @Test
+    void rawWriteExceptionStopsDependentWriteAndPreservesDeviceCode() throws Exception {
+        RecordingHandler h = start(Map.of());
+        GenericActions actions = actions(h);
+        var sequence = actions.writeHoldingRegister(10, 42).thenCompose(r -> actions.writeCoil(11, true));
+        var independent = actions.writeCoil(12, true);
+        Write write = h.writes.getFirst();
+        ModbusSlaveErrorResponseException error = mock(ModbusSlaveErrorResponseException.class);
+        when(error.getExceptionCode()).thenReturn(ModbusSlaveErrorResponseException.ILLEGAL_DATA_ACCESS);
+        write.failure().handle(new AsyncModbusFailure<>(write.request(), error));
+        assertSame(error, failureOf(sequence));
+        assertEquals(List.of(10, 12), h.writes.stream().map(Write::address).toList());
+        h.writes.getLast().succeed();
+        assertEquals(12, independent.get(5, TimeUnit.SECONDS).getRequest().getReference());
+    }
+
+    @Test
+    void rawWriteChainWaitsForBothResponses() throws Exception {
+        RecordingHandler h = start(Map.of());
+        GenericActions actions = actions(h);
+        var sequence = actions.writeHoldingRegister(10, 42).thenCompose(r -> {
+            assertEquals(10, r.getRequest().getReference());
+            var second = actions.writeCoil(11, true);
+            h.writes.getLast().succeed();
+            return second;
+        });
+        assertEquals(1, h.writes.size());
+        h.writes.getFirst().succeed();
+        assertEquals(11, sequence.get(5, TimeUnit.SECONDS).getRequest().getReference());
+        assertEquals(List.of(10, 11), h.writes.stream().map(Write::address).toList());
+    }
+
+    @Test
+    void cancellingCallerFutureDoesNotAdvanceTheWireQueue() throws Exception {
+        RecordingHandler h = start(Map.of());
+        GenericActions actions = actions(h);
+        var first = actions.writeHoldingRegister(10, 42);
+        assertTrue(first.cancel(false));
+        var second = actions.writeCoil(11, true);
+        assertEquals(1, h.writes.size());
+        h.writes.getFirst().succeed();
+        assertTrue(first.isCancelled());
+        assertEquals(2, h.writes.size());
+        assertFalse(second.isDone());
+        h.writes.getLast().succeed();
+        assertEquals(11, second.get(5, TimeUnit.SECONDS).getRequest().getReference());
     }
 
     @Test
@@ -1248,9 +1544,9 @@ class GenericDeviceHandlerTest {
         assertThrows(IllegalArgumentException.class, () -> actions.writeHoldingRegisters(0, new int[0]));
         assertThrows(IllegalArgumentException.class, () -> actions.writeHoldingRegisters(0, new int[124]));
         assertTrue(h.writes.isEmpty());
-        assertTrue(actions.writeCoils(65536 - 1968, new boolean[1968]));
+        assertFalse(actions.writeCoils(65536 - 1968, new boolean[1968]).isDone());
         h.writes.getFirst().succeed();
-        assertTrue(actions.writeHoldingRegisters(65536 - 123, new int[123]));
+        assertFalse(actions.writeHoldingRegisters(65536 - 123, new int[123]).isDone());
         assertEquals(2, h.writes.size());
     }
 
@@ -1258,33 +1554,35 @@ class GenericDeviceHandlerTest {
     void rawActionsRejectUnavailableHandlerAndDropPendingWritesOnDispose() {
         RecordingHandler h = start(Map.of());
         GenericActions actions = actions(h);
-        assertTrue(actions.writeCoil(1, true));
-        assertTrue(actions.writeCoil(2, true));
+        var running = actions.writeCoil(1, true);
+        var waiting = actions.writeCoil(2, true);
         h.dispose();
-        assertFalse(actions.writeCoil(3, true));
+        assertInstanceOf(IllegalStateException.class, failureOf(running));
+        assertInstanceOf(IllegalStateException.class, failureOf(waiting));
+        assertInstanceOf(IllegalStateException.class, failureOf(actions.writeCoil(3, true)));
         h.modbusInitialize();
-        assertTrue(actions.writeCoil(4, true));
-        assertTrue(actions.writeCoil(5, true));
+        assertFalse(actions.writeCoil(4, true).isDone());
+        assertFalse(actions.writeCoil(5, true).isDone());
         h.writes.getFirst().succeed();
         assertEquals(List.of(1, 4), h.writes.stream().map(Write::address).toList());
         h.writes.get(1).succeed();
         assertEquals(5, h.writes.getLast().address());
 
         actions.setThingHandler(null);
-        assertFalse(actions.writeHoldingRegister(6, 1));
+        assertInstanceOf(IllegalStateException.class, failureOf(actions.writeHoldingRegister(6, 1)));
     }
 
     @Test
     void rawActionsCheckAvailabilityAgainWhenDequeued() {
         RecordingHandler h = start(Map.of());
         GenericActions actions = actions(h);
-        assertTrue(actions.writeCoil(1, true));
-        assertTrue(actions.writeCoil(2, true));
+        assertFalse(actions.writeCoil(1, true).isDone());
+        assertFalse(actions.writeCoil(2, true).isDone());
 
         ThingStatusInfo offline = mock(ThingStatusInfo.class);
         when(offline.getStatus()).thenReturn(ThingStatus.OFFLINE);
         h.bridgeStatusChanged(offline);
-        assertFalse(actions.writeCoil(3, true));
+        assertInstanceOf(IllegalStateException.class, failureOf(actions.writeCoil(3, true)));
         h.writes.getFirst().succeed();
         assertEquals(1, h.writes.size());
     }
@@ -1307,8 +1605,8 @@ class GenericDeviceHandlerTest {
         handler = h;
         connect(h);
         GenericActions actions = actions(h);
-        assertFalse(actions.writeHoldingRegister(1, 123));
-        assertTrue(actions.writeHoldingRegister(2, 42));
+        assertInstanceOf(IllegalStateException.class, failureOf(actions.writeHoldingRegister(1, 123)));
+        assertFalse(actions.writeHoldingRegister(2, 42).isDone());
         assertEquals(2, h.writes.getFirst().address());
     }
 
@@ -1405,6 +1703,43 @@ class GenericDeviceHandlerTest {
         assertEquals(20, h.oneTimePolls.getLast().request().getReference());
         answerRead(h, 2, 0x40);
         assertEquals(0x44, h.writes.getLast().register(0));
+    }
+
+    @Test
+    void rejectsInvalidVerifyDelay() {
+        RecordingHandler h = start(Map.of(), channel("negative", "number", Map.of("address", 1, "verifyDelay", -1)),
+                channel("fraction", "number", Map.of("address", 2, "verifyDelay", new BigDecimal("0.0001"))),
+                channel("overflow", "number", Map.of("address", 3, "verifyDelay", Long.MAX_VALUE)));
+        assertTrue(h.polls.isEmpty());
+        assertTrue(h.getThing().getStatusInfo().toString().contains("verifyDelay"));
+    }
+
+    @Test
+    void verificationDelayStartsOnSuccessAndDoesNotHoldTheQueue() {
+        RecordingHandler h = start(Map.of(),
+                channel("slow", "number", Map.of("address", 10, "write", "always", "verify", true, "verifyDelay", 60)),
+                channel("fast", "number", Map.of("address", 20, "write", "always", "verify", true, "verifyDelay", 0)),
+                channel("off", "number", Map.of("address", 30, "write", "always", "verifyDelay", 0)));
+        command(h, "slow", "1");
+        command(h, "fast", "2");
+        command(h, "off", "3");
+        assertTrue(h.verifyJobs.isEmpty());
+        h.writes.getFirst().succeed();
+        assertTrue(h.verifyJobs.iterator().next().getDelay(java.util.concurrent.TimeUnit.SECONDS) > 50);
+        h.writes.get(1).succeed();
+        h.writes.get(2).succeed();
+        waitFor(() -> !h.oneTimePolls.isEmpty());
+        assertEquals(20, h.oneTimePolls.getFirst().request().getReference());
+        assertEquals(2, h.verifyJobs.size());
+    }
+
+    @Test
+    void verificationDelayDefaultsToHalfASecondAndAcceptsMilliseconds() {
+        RecordingHandler h = start(Map.of(), channel("default", "number", Map.of("address", 1)),
+                channel("custom", "number", Map.of("address", 2, "verifyDelay", new BigDecimal("1.125"))));
+        Plan plan = Objects.requireNonNull(h.plan);
+        assertEquals(500, ChannelInfo.millis(plan.channels.get("default").cfg().verifyDelay));
+        assertEquals(1125, ChannelInfo.millis(plan.channels.get("custom").cfg().verifyDelay));
     }
 
     @Test
